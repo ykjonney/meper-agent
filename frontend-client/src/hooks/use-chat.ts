@@ -226,6 +226,8 @@ interface AssistantAccumulator {
   charts: Map<string, string>
   /** 流内 error 事件记录的错误文本。一旦设置，后续 flush 会保持 error 状态。 */
   errorText?: string
+  /** done usage 的毫秒级耗时拆分——flush 时随消息写入（过程卡「已完成 · 用时X」） */
+  execDuration?: { llm: number; tool: number }
 }
 
 /** 从 blocks 中找出所有 tool 块的 tool 对象(用于附件/chart 提取等)。 */
@@ -502,6 +504,7 @@ export function useChat(
       charts: Array.from(acc.charts.values()),
       status: effectiveStatus,
       error: acc.errorText,
+      execDuration: acc.execDuration,
       createdAt: new Date(),
       requestId: acc.requestId,
     }
@@ -716,12 +719,14 @@ export function useChat(
             return
           } else if (event.done) {
             acc.requestId = event.request_id  // §8.2 消息级反馈轮次键
-            // 过程卡「已完成 · 用时X」数据源（done usage 的毫秒级耗时拆分）
+            // 过程卡「已完成 · 用时X」数据源（done usage 的毫秒级耗时拆分）。
+            // 写入 acc 随 flush 落到消息——单独 setMessages 会被随后的
+            // 权威终态 flush 整体替换覆盖（用时刷新前不显示的根因）。
             if (event.usage && (event.usage.llm_duration_ms != null || event.usage.tool_duration_ms != null)) {
-              const usage = { llm: event.usage.llm_duration_ms, tool: event.usage.tool_duration_ms }
-              setMessages((current) =>
-                current.map((m) => (m.id === acc.id ? { ...m, execDuration: usage } : m)),
-              )
+              acc.execDuration = {
+                llm: event.usage.llm_duration_ms ?? 0,
+                tool: event.usage.tool_duration_ms ?? 0,
+              }
             }
             // 权威终态对齐：done 携带与落库同源的 timeline，整体替换流式
             // 累加结果——无论流过程中发生何种漂移（resume 重放/事件重复），
