@@ -1232,50 +1232,9 @@ function renderProcessItems(items: ProcessItem[], openStepId: string | null, set
   return rows
 }
 
-/** 执行段（文本之间的过程段）：段头「执行了 x 个工具」收起该段——
- *  点开段内时序明细（思考/命令/一次调用交错）。纯思考段不岀段头。 */
-function ProcessGroup({ items, openStepId, setOpenStepId }: {
-  items: ProcessItem[]
-  openStepId: string | null
-  setOpenStepId: (v: string | null) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const toolCount = items.filter((i) => i.type === 'tool').length
-  if (!toolCount) {
-    return (
-      <>
-        {items.map((item, i) =>
-          item.type === 'thinking' ? (
-            <div key={`pure-think:${i}`} className="prose-step">
-              <span className="prose-think">思考 · {countZi(item.text)} 字</span>
-            </div>
-          ) : null,
-        )}
-      </>
-    )
-  }
-  return (
-    <div className="process-group">
-      <div
-        className="process-group-head"
-        onClick={() => setOpen((v) => !v)}
-        role="button"
-        aria-expanded={open}
-      >
-        <span>执行了 {toolCount} 个工具</span>
-        <span className="process-group-toggle">{open ? '收起 ↑' : '展开 ↓'}</span>
-      </div>
-      {open ? (
-        <div className="process-group-body">
-          {renderProcessItems(items, openStepId, setOpenStepId)}
-        </div>
-      ) : null}
-    </div>
-  )
-}
-
-/** 外壳展开内容：按时序渲染段序列——叙述文本（正常墨色轻样式）与
- *  执行段（ProcessGroup：段头收起 + 段内明细）交错。 */
+/** 外壳展开内容：严格按时序平铺——叙述文本（正常墨色轻样式）与
+ *  执行明细（思考/命令交错，分段文字形态）直接排布，无段头框
+ *  （主人：执行了x工具的框可以去掉）。 */
 function ProcessSegments({ blocks }: { blocks: ContentBlock[] }) {
   const [openStepId, setOpenStepId] = useState<string | null>(null)
   return (
@@ -1286,12 +1245,9 @@ function ProcessSegments({ blocks }: { blocks: ContentBlock[] }) {
             <Markdown>{seg.text}</Markdown>
           </div>
         ) : (
-          <ProcessGroup
-            key={`flat:${index}`}
-            items={seg.items}
-            openStepId={openStepId}
-            setOpenStepId={setOpenStepId}
-          />
+          <div key={`flat:${index}`}>
+            {renderProcessItems(seg.items, openStepId, setOpenStepId)}
+          </div>
         ),
       )}
     </>

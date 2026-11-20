@@ -1271,47 +1271,6 @@ textarea {
   color: var(--client-accent);
 }
 
-/* 执行段合并行（v7.1）：连续 thinking+tool = 一行「执行了 x 个工具」（含思考），
-   点击展开段内思考折叠行 + 每工具明细 */
-.process-group {
-  border: 1px solid var(--client-border);
-  border-radius: 10px;
-  background: var(--panel);
-  overflow: hidden;
-}
-.process-group-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  cursor: pointer;
-  user-select: none;
-  font-size: 11.5px;
-  color: var(--client-text);
-}
-.process-group-head:active {
-  background: var(--client-surface-muted);
-}
-.process-group-title {
-  font-weight: 600;
-}
-.process-group-dur {
-  margin-left: auto;
-  color: var(--client-text-faint);
-  font-family: ui-monospace, "SF Mono", Menlo, monospace;
-  font-size: 9.5px;
-  white-space: nowrap;
-}
-.process-group-body {
-  margin: 2px 0 4px 6px;
-  padding: 4px 8px;
-  border-left: 2px solid var(--line-strong);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-
 .tool-title > span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3338,7 +3297,10 @@ textarea {
   border-radius: 6px;
 }
 .prose-click:hover {
-  background: color-mix(in srgb, var(--client-surface) 60%, transparent);
+  background: none;
+}
+.prose-click:hover .prose-verb {
+  color: var(--client-text);
 }
 .prose-think {
   font-style: italic;
@@ -3349,10 +3311,15 @@ textarea {
   color: var(--client-text-muted);
   margin-right: 6px;
 }
-.prose-arg,
-.prose-batch-list {
+/* prose-arg 是 code 元素——覆盖全局内联 code 的米灰背景框
+   （主人：像表格一样的边框去掉），纯 mono 文字无任何框 */
+.message-content .prose-arg,
+.message-content .prose-batch-list {
   flex: 1;
   min-width: 0;
+  padding: 0;
+  border-radius: 0;
+  background: none;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 10.5px;
   color: var(--client-text-muted);
@@ -3372,41 +3339,6 @@ textarea {
   flex-direction: column;
   gap: 2px;
 }
-
-/* 执行段（文本之间的过程段）：段头淡色小字收起行 + 段内明细（无大缩进） */
-.process-group {
-  margin: 2px 0;
-}
-.process-group-head {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 6px;
-  border-radius: 6px;
-  cursor: pointer;
-  user-select: none;
-  font-size: 11px;
-  color: var(--client-text-muted);
-}
-.process-group-head:hover {
-  background: color-mix(in srgb, var(--client-surface) 65%, transparent);
-}
-.process-group-head > span:first-child {
-  font-weight: 500;
-}
-.process-group-toggle {
-  font-size: 10px;
-  color: var(--client-text-faint);
-}
-.process-group-body {
-  margin: 2px 0 2px 4px;
-  padding: 2px 0 2px 10px;
-  border-left: 2px solid color-mix(in srgb, var(--client-border-strong) 60%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
 /* 产物预览 Modal：Markdown 渲染容器（限高滚动，复用正文字号） */
 .file-preview-md {
   max-height: 62vh;
