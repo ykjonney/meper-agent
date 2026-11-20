@@ -22,6 +22,8 @@ import {
 } from 'antd'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 
+import { Markdown } from './MessageContent'
+
 import {
   downloadSessionFile,
   downloadSessionZip,
@@ -72,7 +74,7 @@ export function GeneratedFiles({
   const [loading, setLoading] = useState(false)
   const [preview, setPreview] = useState<{
     name: string
-    kind: 'image' | 'pdf' | 'text' | 'unsupported'
+    kind: 'image' | 'pdf' | 'md' | 'text' | 'unsupported'
     url?: string
     text?: string
   } | null>(null)
@@ -113,9 +115,11 @@ export function GeneratedFiles({
         setPreview({ name, kind: 'image', url: URL.createObjectURL(blob) })
       } else if (mime === 'application/pdf' || name.toLowerCase().endsWith('.pdf')) {
         setPreview({ name, kind: 'pdf', url: URL.createObjectURL(blob) })
+      } else if (/\.(md|markdown)$/i.test(name)) {
+        setPreview({ name, kind: 'md', text: await blob.text() })
       } else if (
         mime.startsWith('text/') ||
-        /\.(md|txt|json|csv|html|xml|ya?ml)$/i.test(name)
+        /\.(txt|json|csv|html|xml|ya?ml)$/i.test(name)
       ) {
         setPreview({ name, kind: 'text', text: await blob.text() })
       } else {
@@ -237,6 +241,11 @@ export function GeneratedFiles({
         ) : null}
         {preview?.kind === 'pdf' ? (
           <iframe className="file-preview-pdf" src={preview.url} title={preview.name} />
+        ) : null}
+        {preview?.kind === 'md' ? (
+          <div className="file-preview-md">
+            <Markdown>{preview.text ?? ''}</Markdown>
+          </div>
         ) : null}
         {preview?.kind === 'text' ? (
           <pre className="file-preview-text">{preview.text}</pre>

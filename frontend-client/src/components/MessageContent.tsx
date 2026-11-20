@@ -137,8 +137,8 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
 }
 
-/** Markdown 渲染(带统一的 components 配置)。 */
-function Markdown({ children }: { children: string }) {
+/** Markdown 渲染(带统一的 components 配置)。产物预览等场景共用。 */
+export function Markdown({ children }: { children: string }) {
   return (
     <div className="md-host">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
