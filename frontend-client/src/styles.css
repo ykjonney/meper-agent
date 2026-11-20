@@ -3353,3 +3353,37 @@ textarea {
 .file-preview-md .md-host :last-child {
   margin-bottom: 0;
 }
+
+/* 执行段合并行（无框版）：裸文字行——「执行了 x 个工具 · 展开↓/收起↑」，
+   无背景无边框（主人：框去掉，合并保留），hover 仅文字加深 */
+.process-group {
+  margin: 2px 0;
+}
+.process-group-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+  color: var(--client-text-muted);
+}
+.process-group-head:hover {
+  color: var(--client-text);
+}
+.process-group-head > span:first-child {
+  font-weight: 500;
+}
+.process-group-toggle {
+  font-size: 10px;
+  color: var(--client-text-faint);
+}
+.process-group-body {
+  margin: 2px 0 2px 4px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--client-border-strong) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}

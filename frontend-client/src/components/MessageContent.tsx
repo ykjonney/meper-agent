@@ -1232,9 +1232,51 @@ function renderProcessItems(items: ProcessItem[], openStepId: string | null, set
   return rows
 }
 
-/** 外壳展开内容：严格按时序平铺——叙述文本（正常墨色轻样式）与
- *  执行明细（思考/命令交错，分段文字形态）直接排布，无段头框
- *  （主人：执行了x工具的框可以去掉）。 */
+/** 执行段合并（恢复）：文本之间的一段连续 thinking+tool 收起为
+ *  「执行了 x 个工具」一行（点开段内时序明细）；纯思考段不岀段头。
+ *  段头为裸文字行（无框无边框——主人要去掉的是框不是合并）。 */
+function ProcessGroup({ items, openStepId, setOpenStepId }: {
+  items: ProcessItem[]
+  openStepId: string | null
+  setOpenStepId: (v: string | null) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const toolCount = items.filter((i) => i.type === 'tool').length
+  if (!toolCount) {
+    return (
+      <>
+        {items.map((item, i) =>
+          item.type === 'thinking' ? (
+            <div key={`pure-think:${i}`} className="prose-step">
+              <span className="prose-think">思考 · {countZi(item.text)} 字</span>
+            </div>
+          ) : null,
+        )}
+      </>
+    )
+  }
+  return (
+    <div className="process-group">
+      <div
+        className="process-group-head"
+        onClick={() => setOpen((v) => !v)}
+        role="button"
+        aria-expanded={open}
+      >
+        <span>执行了 {toolCount} 个工具</span>
+        <span className="process-group-toggle">{open ? '收起 ↑' : '展开 ↓'}</span>
+      </div>
+      {open ? (
+        <div className="process-group-body">
+          {renderProcessItems(items, openStepId, setOpenStepId)}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** 外壳展开内容：严格按时序——叙述文本（正常墨色轻样式）与执行段
+ *  （ProcessGroup 合并行「执行了 x 个工具」收起，段内明细交错）。 */
 function ProcessSegments({ blocks }: { blocks: ContentBlock[] }) {
   const [openStepId, setOpenStepId] = useState<string | null>(null)
   return (
@@ -1245,9 +1287,12 @@ function ProcessSegments({ blocks }: { blocks: ContentBlock[] }) {
             <Markdown>{seg.text}</Markdown>
           </div>
         ) : (
-          <div key={`flat:${index}`}>
-            {renderProcessItems(seg.items, openStepId, setOpenStepId)}
-          </div>
+          <ProcessGroup
+            key={`flat:${index}`}
+            items={seg.items}
+            openStepId={openStepId}
+            setOpenStepId={setOpenStepId}
+          />
         ),
       )}
     </>
