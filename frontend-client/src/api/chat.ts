@@ -189,9 +189,15 @@ export async function getSessionFile(
   const path =
     AUTH_MODE === 'apikey'
       ? withVisitor(
-          `/v1/ext/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileName)}`,
+          `/v1/ext/sessions/${encodeURIComponent(sessionId)}/files/${fileName
+            .split('/')
+            .map(encodeURIComponent)
+            .join('/')}`,
         )
-      : `/v1/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileName)}`
+      : `/v1/sessions/${encodeURIComponent(sessionId)}/files/${fileName
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}`
   return apiRequest<Blob>(path)
 }
 

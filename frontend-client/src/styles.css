@@ -3406,3 +3406,18 @@ textarea {
   flex-direction: column;
   gap: 1px;
 }
+
+/* 产物预览 Modal：Markdown 渲染容器（限高滚动，复用正文字号） */
+.file-preview-md {
+  max-height: 62vh;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--client-text);
+}
+.file-preview-md .md-host :first-child {
+  margin-top: 0;
+}
+.file-preview-md .md-host :last-child {
+  margin-bottom: 0;
+}

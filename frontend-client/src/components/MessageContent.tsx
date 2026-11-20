@@ -15,6 +15,7 @@ import {
   FileOutlined,
   FileSearchOutlined,
   FileTextOutlined,
+  DownloadOutlined,
   FolderOpenOutlined,
   FormOutlined,
   GlobalOutlined,
@@ -31,12 +32,12 @@ import {
   ToolOutlined,
 } from '@ant-design/icons'
 import { Mermaid } from '@ant-design/x'
-import { App, Button, Collapse, Image, Tag, Tooltip, Typography } from 'antd'
+import { App, Button, Collapse, Image, Modal, Tag, Tooltip, Typography } from 'antd'
 import { isValidElement, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
-import { downloadSessionFile, downloadUploadedFile } from '../api/chat'
+import { downloadSessionFile, downloadUploadedFile, getSessionFile } from '../api/chat'
 import {
   DISMISSED_CLARIFICATION_TEXT,
   type AttachmentView,
@@ -966,6 +967,9 @@ function ToolResult({
   )
 }
 
+/** 产物/附件卡：点击预览（图片 Image / Markdown 渲染 / 文本 pre / pdf iframe），
+ *  Modal 内提供下载；不可预览类型点击直接下载。output 产物 id 存
+ *  `output:<相对 output/ 的路径>`，拉取时还原完整工作区路径。 */
 function AttachmentItem({
   attachment,
   sessionId,
@@ -974,6 +978,57 @@ function AttachmentItem({
   sessionId: string
 }) {
   const { message } = App.useApp()
+  const [preview, setPreview] = useState<{
+    kind: 'image' | 'pdf' | 'md' | 'text'
+    url?: string
+    text?: string
+  } | null>(null)
+  // 后端 /files/{file_path:path} 以 output/ 目录为根解析——output 产物传
+  // 相对 output/ 的路径（id 存的 rel），不带前缀
+  const workspacePath = attachment.id.startsWith('output:')
+    ? attachment.id.slice('output:'.length)
+    : attachment.name
+  const download = () => {
+    const task =
+      attachment.source === 'upload'
+        ? downloadUploadedFile(attachment.id, attachment.name)
+        : downloadSessionFile(sessionId, workspacePath)
+    void task.catch(() => message.error('文件下载失败'))
+  }
+  const openPreview = async () => {
+    // 已有内联 url 的图片直接预览
+    if (attachment.kind === 'image' && attachment.url) {
+      setPreview({ kind: 'image', url: attachment.url })
+      return
+    }
+    if (attachment.source === 'upload') {
+      download()
+      return
+    }
+    let blob: Blob
+    try {
+      blob = await getSessionFile(sessionId, workspacePath)
+    } catch {
+      message.error('文件读取失败')
+      return
+    }
+    const name = attachment.name.toLowerCase()
+    const mime = blob.type || ''
+    if (mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/.test(name)) {
+      setPreview({ kind: 'image', url: URL.createObjectURL(blob) })
+    } else if (mime === 'application/pdf' || name.endsWith('.pdf')) {
+      setPreview({ kind: 'pdf', url: URL.createObjectURL(blob) })
+    } else if (/\.(md|markdown)$/.test(name)) {
+      setPreview({ kind: 'md', text: await blob.text() })
+    } else if (
+      mime.startsWith('text/') ||
+      /\.(txt|json|csv|html?|xml|ya?ml)$/.test(name)
+    ) {
+      setPreview({ kind: 'text', text: await blob.text() })
+    } else {
+      download()
+    }
+  }
   if (attachment.kind === 'image' && attachment.url) {
     return (
       <Image
@@ -984,29 +1039,50 @@ function AttachmentItem({
       />
     )
   }
+  const previewable =
+    attachment.source !== 'upload' ||
+    (attachment.kind === 'image' && !!attachment.url)
   return (
-    <Button
-      className="message-file"
-      icon={<FileOutlined />}
-      onClick={() => {
-        // output 产物：id 存 `output:<相对 output/ 的路径>`，还原完整工作区路径
-        const rel = attachment.id.startsWith('output:')
-          ? attachment.id.slice('output:'.length)
-          : attachment.name
-        const download =
-          attachment.source === 'upload'
-            ? downloadUploadedFile(attachment.id, attachment.name)
-            : downloadSessionFile(
-                sessionId,
-                attachment.source === 'output' ? `output/${rel}` : attachment.name,
-              )
-        void download.catch(() =>
-          message.error('文件下载失败'),
-        )
-      }}
-    >
-      {attachment.name}
-    </Button>
+    <>
+      <Button
+        className="message-file"
+        icon={<FileOutlined />}
+        onClick={() => void openPreview()}
+      >
+        {attachment.name}
+      </Button>
+      <Modal
+        title={attachment.name}
+        open={Boolean(preview)}
+        width="min(760px, calc(100vw - 48px))"
+        footer={
+          <Button type="primary" icon={<DownloadOutlined />} onClick={download}>
+            下载
+          </Button>
+        }
+        onCancel={() => {
+          if (preview?.url) URL.revokeObjectURL(preview.url)
+          setPreview(null)
+        }}
+        destroyOnHidden
+      >
+        {preview?.kind === 'image' ? (
+          <img className="file-preview-image" src={preview.url} alt={attachment.name} />
+        ) : null}
+        {preview?.kind === 'pdf' ? (
+          <iframe className="file-preview-pdf" src={preview.url} title={attachment.name} />
+        ) : null}
+        {preview?.kind === 'md' ? (
+          <div className="file-preview-md">
+            <Markdown>{preview.text ?? ''}</Markdown>
+          </div>
+        ) : null}
+        {preview?.kind === 'text' ? (
+          <pre className="file-preview-text">{preview.text}</pre>
+        ) : null}
+        {!previewable && !preview ? null : null}
+      </Modal>
+    </>
   )
 }
 
