@@ -317,3 +317,81 @@ ToolLedger 是 Runtime 内部保障机制，不是用户必须理解的产品概
 - ToolLedger 负责内部调用可靠性，不扩展成复杂的业务 Operation 产品模型。
 
 实现时优先修正 MCP 返回语义、ToolLedger 完成判断和取消异常透传，再逐步统一其他工具执行入口。核心执行状态语义已确认：`COMPLETED` 表示取得工具结果，不代表业务成功；`NOT_EXECUTED` 表示确定未执行；`UNKNOWN` 表示未取得最终结果且无法确认外部执行状态。调用完成状态与结果可回放性必须分离。
+
+---
+
+## MCP 执行链路改造建议（讨论稿）
+
+> 本节记录当前代码审查后的实现建议，尚未授权修改代码。核心执行语义（COMPLETED / NOT_EXECUTED / UNKNOWN）已确认；具体异常类、适配器行为和接口形态仍需通过锁定依赖版本的集成测试验证。
+
+### 1. 当前问题
+
+当前 `_user_token_interceptor` 在凭证准备失败时构造 `CallToolResult(isError=True)` 返回。该结果发生在 MCP Server handler 被调用之前，却使用了 MCP Server 的结果通道，导致 Runtime 凭证异常与 Server 工具错误难以区分。
+
+现有 MCP interceptor 测试明确断言凭证失败时返回 `isError=True` 且不抛异常，但尚未覆盖 Adapter、Tool Wrapper 和 ToolLedger 串联后的最终行为。
+
+Tool Wrapper / ToolNode 可能将异常转换为 `ToolMessage(status="error")`。当前 ToolLedger 以该状态判断是否取得结果，会把多种事实混在一起：Server 已返回业务错误、调用前凭证失败、请求发出后超时等。
+
+此外，当前账本对无法按现有 schema 回放的结构化结果可能记为 `UNKNOWN`，把“调用是否完成”和“结果能否回放”混为一谈。
+
+### 2. 目标行为
+
+| 场景 | 对 Agent 的表达 | ToolLedger 状态 |
+|---|---|---|
+| MCP Server 返回正常结果 | 保留 Server 原始结果 | `COMPLETED` |
+| MCP Server 返回 `isError=true` | 保留 Server 原始错误结果，不伪装成 Runtime 异常 | `COMPLETED` |
+| 调用前凭证准备失败 | 统一 Runtime 执行异常，附原因和授权指引 | `NOT_EXECUTED` |
+| 调用前权限拒绝 | 统一 Runtime 执行异常 | `NOT_EXECUTED` |
+| 请求发出后超时/连接中断，未取得最终结果 | 统一 Runtime 执行异常，提示先核实状态 | `UNKNOWN` |
+| 用户强制取消 | 保持 Runtime 取消控制流，不伪装成普通工具错误 | 根据调用阶段记录；无法确认时为 `UNKNOWN` |
+
+`COMPLETED` 只表示工具已返回结果，不表示业务成功。HTTP 状态码、MCP `isError` 和业务错误码不应被 Runtime 用来推断业务成功与否。
+
+### 3. 建议改造边界
+
+#### MCP Interceptor
+
+- 保留现有 `McpCredentialError` 及其结构化元数据。
+- 凭证解析、兑换或授权准备失败时，抛出/传递统一 Runtime 执行异常，不再构造 MCP `CallToolResult`。
+- 凭证准备成功后才调用 MCP Server handler。
+- MCP Server 已返回的合法 `CallToolResult`（包括 `isError=true`）保留其原始语义。
+- 异常传递仍需保留前端授权卡片所需的 `app_id`、`app_name`、`reason` 等字段，以及 Agent 所需的授权引导信息；不能因改为异常就丢失现有 UX 能力。
+
+#### Tool Wrapper / ToolNode 适配边界
+
+- 统一捕获执行层异常，并向 Agent 提供稳定的异常代码、来源、可读原因、执行确定性和可选处理指引。
+- 不把所有异常简单压成普通字符串；保留可供 Runtime / Ledger 判断的结构化异常信息。
+- 保留 `GraphBubbleUp`、`asyncio.CancelledError` 等控制流和取消语义，不将其当作普通工具异常吞掉。
+- 必须以实际 LangGraph ToolNode 行为验证异常最终是抛出、转成 ToolMessage，还是被其他层处理；不能假设 Wrapper 单层捕获就能保留全部信息。
+
+#### ToolLedger
+
+- 调用完成状态按实际执行事实记录为 `COMPLETED`、`NOT_EXECUTED` 或 `UNKNOWN`。
+- 不再单独依赖 `ToolMessage.status` 判断执行事实；应由适配层保留的原始结果/结构化异常提供依据。
+- 将“调用状态”与“结果是否可持久化、是否可回放”分开。已完成但当前 schema 不支持回放的结果仍是 `COMPLETED`；回放能力不足不能反向把调用变成 `UNKNOWN`。
+- 未取得最终结果时，依据调用阶段区分确定未执行与结果未知；不能盲目重试可能产生副作用的调用。
+
+### 4. 必须先完成的依赖版本验证
+
+项目锁定 `langchain-mcp-adapters 0.2.2`。目前尚未取得该锁定版本的完整源码并验证其具体行为；新版实现只能作为参考，不能直接推断 0.2.2。
+
+在改生产代码前，先针对实际锁定版本建立集成测试，覆盖：
+
+1. Server 返回 `CallToolResult(isError=False)`。
+2. Server 返回 `CallToolResult(isError=True)`。
+3. Interceptor 在调用 handler 前抛出凭证异常。
+4. MCP Session / Transport 连接失败。
+5. 上述结果经过 Adapter、LangChain ToolNode、Tool Wrapper 后的实际类型与状态。
+6. 上述场景经过 ToolLedger 后的最终状态和恢复行为。
+
+测试应断言 handler 是否被调用、Agent 最终收到的内容、异常元数据是否保留，以及 Ledger 状态；不能只测试 Interceptor 的局部返回值。
+
+### 5. 实施顺序建议
+
+1. 先补齐并运行锁定版本的 MCP Adapter 集成测试，确认真实调用链。
+2. 调整 Interceptor 的凭证失败通道，保留现有授权元数据。
+3. 调整 Wrapper / ToolNode 边界，确保 Agent 能收到统一异常且取消控制流不变。
+4. 调整 ToolLedger 的状态判定，并分离结果回放能力。
+5. 最后扩展到其他 Tool / Connector 执行入口，避免在 MCP 语义尚未验证前进行大范围重构。
+
+本节是实现建议，不代表已经批准具体代码修改。
