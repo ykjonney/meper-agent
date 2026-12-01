@@ -121,7 +121,6 @@
 - **决策：** Agent Owner / Manager 管理自身 Agent 的委派绑定；Organization Admin 通过组织级 Policy 约束组织内委派行为，但不因管理员身份自动取得个人 Agent Definition 的修改权。
 - **影响：** Agent Configuration、Agent Access 和 Organization Governance 必须分离。组织策略对执行的限制仍可覆盖个人配置允许的范围。
 
-
 ### PD-020：Plan 是 Agent Runtime 的一等能力，Todo 是 Task 的视图
 
 - **状态：Confirmed**
@@ -133,7 +132,6 @@
 - **状态：Confirmed**
 - **决策：** Task 完成不能仅依赖 Agent 自我声明；Agent 提交 completion claim 和 Evidence 后，按风险分级 Verification Policy 验收。低风险任务可采用轻量自动检查，高风险操作或关键决策可要求确定性验证器或授权人工确认。
 - **影响：** Task 需要可追溯的 Acceptance Criteria、Evidence 和 Verification Result。Work 最终完成还必须满足 Work 自身的 Acceptance Criteria，不能仅以 Todo 全部勾选作为依据。
-
 
 ### PD-022：Task Identity、Revision 与 Runtime State 三层分离
 
@@ -171,6 +169,18 @@
 - **建议：** Attempt 创建时固定 `taskRevisionId`；Plan Version 激活不自动改变运行中 Attempt 的执行语义。Revision 迁移必须先安全停止旧执行并裁决外部副作用。
 - **影响：** Replanning 不会静默改变正在执行的任务定义；Acceptance Criteria 实质变化后需要重新验证。
 
+### PD-036：原始协作历史、摘要与项目记忆分层
+
+- **状态：Confirmed（核心原则） / Proposed（具体维护机制）**
+- **决策：** 原始聊天与协作历史作为可回溯的事实来源，不参与 Agent 上下文压缩，也不被摘要覆盖；摘要从历史中提炼并作为 Agent 可用上下文；Project Memory 与 Channel History Summary 分别承担项目长期知识和频道讨论连续性的职责。
+- **影响：**
+  - Agent 不必把完整历史一次性注入上下文，但必须能在权限范围内检索完整历史。
+  - 摘要中的重要信息需要保留来源，必要时可回溯到原始消息、Thread、Activity、Work、Execution、Decision 和 Artifact。
+  - 跨频道理解通过检索相关频道摘要和原始历史完成；MVP 不额外维护 Project Activity Summary。
+  - 摘要、Memory 和原始历史不可互相替代；AI 摘要或推断不自动成为正式 Decision。
+  - 个人与团队的信息边界保持不变，个人上下文不会因 Agent 读取团队资料而自动进入团队历史。
+- **详细设计：** [Collaboration History & Agent Context Design](./collaboration-history-context-design.md)。
+
 ## Open Questions
 1. Personal Work 转入 Project 的具体操作语义：迁移、关联、复制还是创建协作 Work。
 2. Personal Artifact 分享后的归属、访问控制继承、撤销与版本可见性。
@@ -188,6 +198,8 @@
 14. Task 多 Assignee、并行 Execution 和运行中 Task 的 Replanning 迁移策略。
 15. Verification Policy 的风险等级、默认策略、独立验证要求及组织可配置边界。
 16. Agent Local Plan 的持久化模型、层级深度和父 Task 验收映射。
+17. Channel Summary 的更新触发、摘要版本与来源范围如何维护。
+18. 跨频道检索如何识别同一问题在不同频道的讨论，以及如何处理摘要冲突和权限变化。
 
 ## Change policy
 
