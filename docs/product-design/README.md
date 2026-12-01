@@ -11,6 +11,7 @@
 | [产品战略基线](./product-strategy.md) | 产品定位、核心用户价值、产品边界、核心闭环、MVP 与演进原则 | Baseline |
 | [架构决策记录](./decision-log.md) | 已确认的产品与领域设计决策、理由和待决问题 | Living document |
 | [领域模型总览](./domain-model.md) | Organization、Project、Space、Work、Work Run、Agent、Execution、Artifact 等跨领域关系 | Design baseline |
+| [Collaboration History & Agent Context](./collaboration-history-context-design.md) | 原始协作历史、Channel Summary、Project Memory、Agent 上下文组合与回溯 | Product proposal |
 | [Agent Domain](./agent-domain.md) | Agent 身份、所有权、版本、能力、记忆、参与、委派绑定与治理 | Design baseline |
 | [Plan Domain](./plan-domain.md) | Work Plan、Plan Version、Milestone、Task、Verification、Replanning 与 Agent Local Plan | Proposed |
 | [Plan Runtime Integration](./plan-runtime-integration.md) | Task Revision、Task Attempt、Coordinator、Execution 集成、事件一致性与 Recovery 协议 | Proposed |
@@ -42,11 +43,12 @@
 
 1. [产品战略基线](./product-strategy.md)
 2. [架构决策记录](./decision-log.md)
-3. [Agent Domain](./agent-domain.md)
-4. [领域模型总览](./domain-model.md)
-5. [Plan Domain](./plan-domain.md)
-6. [Plan Runtime Integration & Recovery Protocol](./plan-runtime-integration.md)
-7. [Execution Domain ↔ Plan Runtime Gap Analysis](./execution-plan-gap-analysis.md)
-8. [Plan Persistence & Transaction Design](./plan-persistence-transaction-design.md)
-9. 各领域详细设计
-10. MVP 规格与实施路线图
+3. [Collaboration History & Agent Context](./collaboration-history-context-design.md)
+4. [Agent Domain](./agent-domain.md)
+5. [领域模型总览](./domain-model.md)
+6. [Plan Domain](./plan-domain.md)
+7. [Plan Runtime Integration & Recovery Protocol](./plan-runtime-integration.md)
+8. [Execution Domain ↔ Plan Runtime Gap Analysis](./execution-plan-gap-analysis.md)
+9. [Plan Persistence & Transaction Design](./plan-persistence-transaction-design.md)
+10. 各领域详细设计
+11. MVP 规格与实施路线图
