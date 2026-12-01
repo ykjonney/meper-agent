@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useLayoutEffect, useMemo, Fragment, FormEv
 import { Agent, Message, type ChatAttachment, type TimelineEntry } from '../../types'
 import {
   Send, Plus, Trash2, FileCode, CheckCircle, Check,
-  Bot, Terminal, Loader2, Paperclip, Brain, X, ClipboardList, ShieldAlert,
+  Bot, FolderKanban, Terminal, Loader2, Paperclip, Brain, X, ClipboardList, ShieldAlert,
   Wrench, AlertTriangle, ChevronRight, ChevronDown, User, Download, FileText, Image as ImageIcon, Copy, RotateCcw,
   PenLine, SquarePen, FolderSearch, Search, Globe, Link2, BarChart3, FileSearch, BookOpen,
   ThumbsUp, ThumbsDown, PanelRight, Workflow,
@@ -69,6 +69,7 @@ export const MORE_ICONS: Record<string, typeof LayoutDashboard> = {
 
 /** 侧栏主要功能 4 项（其余导航项收纳进「··· 更多」）；语义图标按 id 映射。 */
 export const PRIMARY_NAV: { id: string; label: string; Icon: (p: { size?: number; className?: string }) => ReactNode }[] = [
+  { id: 'projects', label: '项目', Icon: FolderKanban },
   { id: 'agents', label: '智能体', Icon: IconAgent },
   { id: 'board', label: '任务', Icon: IconTask },
   { id: 'workflows', label: '工作流', Icon: IconFlow },
