@@ -181,12 +181,12 @@
   - 个人与团队的信息边界保持不变，个人上下文不会因 Agent 读取团队资料而自动进入团队历史。
 - **详细设计：** [Collaboration History & Agent Context Design](./collaboration-history-context-design.md)。
 
-### PD-037：Channel Summary 优先保留活跃主题，已结束主题按需回溯
+### PD-037：Channel Summary 当前内容优先，历史按需回溯
 
-- **状态：Confirmed（产品策略） / Proposed（活跃状态判定与索引机制）**
-- **决策：** Channel Summary 重点保留当前活跃讨论主题及其背景、关键贡献、当前结论、未解决问题和工作进展。已结束主题在摘要主体中仅保留简要索引和检索线索，Agent 需要时再检索历史。
-- **长期知识：** 已结束主题中仍有长期价值的结论，应按 Project Memory 规则提议沉淀，不因主题结束而失去可用入口。
-- **影响：** Channel Summary 不随频道历史无限增长；原始历史不删除，仍可按权限检索。主题活跃/结束判定及索引保留细节继续评审。
+- **状态：Confirmed（产品策略）**
+- **决策：** Channel Summary 是一份持续更新的频道摘要，重点帮助 Agent 理解频道背景、近期讨论、当前进展、已确认结论和待解决事项。随着讨论变化，摘要更新当前情况；不再持续占据篇幅的旧内容可以压缩为简要历史线索，Agent 需要时再检索原始历史。
+- **长期知识：** 讨论中形成且具有长期价值的结论，按 Project Memory 规则提议沉淀，不因近期摘要不再重点呈现而丢失。
+- **影响：** 原始历史不删除，仍可按权限检索。该策略只规定摘要内容如何取舍，不引入 Topic 对象、Topic ID、主题合并拆分或主题生命周期。
 - **详细设计：** [Collaboration History & Agent Context Design](./collaboration-history-context-design.md)。
 
 ## Open Questions
