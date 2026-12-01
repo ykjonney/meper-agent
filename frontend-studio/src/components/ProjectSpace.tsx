@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowLeft, ArrowRight, Bot, Check, ChevronDown, ChevronRight, FileText,
-  FolderKanban, FolderOpen, Globe2, LayoutGrid, LockKeyhole, MoreHorizontal,
-  Plus, Search, Share2, Sparkles, Users, X, BookOpen, Clock3, FileCode2,
-  FileSpreadsheet, Image as ImageIcon, MessageSquare, Settings2, ShieldCheck,
+  FolderKanban, FolderOpen, LayoutGrid, LockKeyhole, MoreHorizontal,
+  Plus, Search, Share2, Sparkles, Users, X, BookOpen, FileCode2,
+  FileSpreadsheet, Image as ImageIcon, ShieldCheck,
 } from 'lucide-react';
 
 type ProjectTab = 'overview' | 'knowledge' | 'artifacts' | 'agents' | 'members';
@@ -148,7 +148,7 @@ export function ProjectSpace({ onBackToChat }: { onBackToChat?: () => void }) {
                         { name: '陈宇', action: '发布了共享成果', item: 'Project 协作边界说明', time: '今天 09:18', color: 'bg-sky-100 text-sky-700', icon: FileText },
                         { name: '周宁', action: '更新了项目知识', item: '产品设计原则', time: '昨天 16:42', color: 'bg-emerald-100 text-emerald-700', icon: BookOpen },
                         { name: '林晓', action: '将 Agent 授权给项目', item: '产品研究员', time: '昨天 11:06', color: 'bg-violet-100 text-violet-700', icon: Bot },
-                      ].map((item, i) => <div key={i} className="flex gap-3"><div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs shrink-0 ${item.color}`}>{item.name[0]}</div><div className="min-w-0 flex-1"><div className="text-xs leading-5"><span className="font-medium">{item.name}</span><span className="text-ink-dim"> {item.action} </span><span className="font-medium">{item.item}</span></div><div className="text-[10px] text-ink-faint mt-1">{item.time}</div></div><item.icon size={15} className="text-ink-faint mt-1" /></div>)}
+                      ].map((item, i) => { const ActivityIcon = item.icon; return <div key={i} className="flex gap-3"><div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs shrink-0 ${item.color}`}>{item.name[0]}</div><div className="min-w-0 flex-1"><div className="text-xs leading-5"><span className="font-medium">{item.name}</span><span className="text-ink-dim"> {item.action} </span><span className="font-medium">{item.item}</span></div><div className="text-[10px] text-ink-faint mt-1">{item.time}</div></div><ActivityIcon size={15} className="text-ink-faint mt-1" /></div>; })
                     </div>
                   </section>
                   <section className="rounded-2xl border border-line bg-panel p-6">
