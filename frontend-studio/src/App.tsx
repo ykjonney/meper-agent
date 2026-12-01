@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import {
-  Bot, LayoutDashboard, Layers, Key,
+  Bot, LayoutDashboard, Layers, Key, FolderKanban,
   ListTodo, Shield,
   Clock,
   Link2, ArrowLeftRight, Store, Plug,
@@ -17,6 +17,7 @@ import { AuthInitializer } from './components/AuthInitializer';
 import { Toaster } from './components/ui/toast';
 import { ConfirmHost } from './components/ui/confirm';
 import { ChatHomepage } from './components/ChatHomepage';
+import { ProjectSpace } from './components/ProjectSpace';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskDetailPage } from './components/task/TaskDetailPage';
 import { Dashboard } from './components/Dashboard';
@@ -62,6 +63,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
+  { id: 'projects', label: '项目', icon: FolderKanban },
   // 任务看板 badge 由下方 activeTaskCount 实时注入（执行中 + 等待人工）。
   { id: 'board', label: '任务看板', icon: ListTodo },
   { id: 'dashboard', label: '仪表盘', icon: LayoutDashboard, permission: 'execution:read:own' },
@@ -234,7 +236,7 @@ export default function App() {
   // If the active tab got filtered out, fall back to the first visible tab.
   // chat（默认主页）与 profile 是非导航项的合法页面，不参与回退判断。
   useEffect(() => {
-    if (activeTab === 'chat' || activeTab === 'profile') return;
+    if (activeTab === 'chat' || activeTab === 'profile' || activeTab === 'projects') return;
     if (!visibleNav.some((n) => n.id === activeTab)) {
       setActiveTab('chat');
     }
@@ -308,6 +310,8 @@ export default function App() {
             </div>
           )}
           <div id="content_stage" className={stageClass}>
+            {activeTab === 'projects' && <ProjectSpace onBackToChat={() => setActiveTab('chat')} />}
+
             {activeTab === 'board' && (
               <TaskBoard theme={theme} onOpenTaskDetail={(id) => setActiveTaskDetail({ id, mode: 'full' })} />
             )}
