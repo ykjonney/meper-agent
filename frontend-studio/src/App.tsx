@@ -279,6 +279,7 @@ export default function App() {
   // 非聊天路由的右侧内容：license 条 + 页面 stage。组装后交给全局壳层
   // （ChatHomepage 的融合侧栏在所有页面保持不变，仅右侧区域切换）。
   const stageClass =
+    activeTab === 'projects' ? 'h-full flex flex-col overflow-hidden p-0' :
     activeTab === 'board' ? 'h-full flex flex-col p-6 pb-0 overflow-hidden' :
     activeTab === 'workflows' && openWorkflow ? 'h-full flex flex-col p-6 overflow-hidden' :
     // Agent 编辑器自带贴底 footer 与内部滚动，stage 去 padding 由页面控制留白
