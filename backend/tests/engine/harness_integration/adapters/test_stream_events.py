@@ -101,10 +101,10 @@ async def test_text_delta_from_stream_chunk():
 
 @pytest.mark.asyncio
 async def test_text_complete_from_model_end():
-    """on_chat_model_end with text content → text event."""
+    """on_chat_model_end with text content → text event（无工具调用 → final=True 终答）."""
     events = [{"event": "on_chat_model_end", "data": {"output": _AIMessage(content="final answer")}}]
     emitted = await _run(events)
-    assert {"type": "text", "content": "final answer"} in emitted
+    assert {"type": "text", "content": "final answer", "final": True} in emitted
 
 
 @pytest.mark.asyncio
@@ -147,7 +147,7 @@ async def test_tool_call_from_model_end():
     )
     events = [{"event": "on_chat_model_end", "data": {"output": output}}]
     emitted = await _run(events)
-    assert {"type": "text", "content": "let me check"} in emitted
+    assert {"type": "text", "content": "let me check", "final": False} in emitted
     assert {"type": "tool_call", "tool_name": "read", "args": {"path": "x"}, "id": "c1"} in emitted
 
 
@@ -161,11 +161,11 @@ async def test_on_tool_start_emits_nothing():
 
 @pytest.mark.asyncio
 async def test_tool_result_from_tool_end():
-    """on_tool_end → tool_result event."""
+    """on_tool_end → tool_result event（mock 路径无 on_start/end 配对计时 → duration_ms=0）."""
     events = [{"event": "on_tool_end", "name": "write", "data": {"output": _ToolMessage(content="done")}}]
     emitted = await _run(events)
     assert {"type": "tool_result", "tool_name": "write", "content": "done",
-            "status": "success", "tool_call_id": ""} in emitted
+            "status": "success", "tool_call_id": "", "duration_ms": 0} in emitted
 
 
 @pytest.mark.asyncio
