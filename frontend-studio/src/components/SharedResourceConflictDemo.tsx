@@ -49,7 +49,7 @@ const scenarios: Record<FileKind, {
 export function SharedResourceConflictDemo({ onClose }: { onClose: () => void }) {
   const [kind, setKind] = useState<FileKind>('document');
   const [stage, setStage] = useState<Stage>('editing');
-  const [resolution, setResolution] = useState<'keep' | 'replace' | 'merge' | null>(null);
+  const [resolution, setResolution] = useState<'keep' | 'replace' | 'merge' | 'copy' | null>(null);
   const [mergedText, setMergedText] = useState('');
   const [version, setVersion] = useState(13);
   const scenario = scenarios[kind];
@@ -74,6 +74,7 @@ export function SharedResourceConflictDemo({ onClose }: { onClose: () => void })
     if (resolution === 'keep') return '已保留当前版本。你的修改作为未采纳版本保存，可随时重新打开。';
     if (resolution === 'replace') return '已用你的修改生成新版本。原当前版本仍保留在历史记录中。';
     if (resolution === 'merge') return '合并结果已提交为新版本，基于最新版本再次校验后成为当前版本。';
+    if (resolution === 'copy') return '已将你的修改另存为一个独立 Artifact。项目当前文件保持不变，双方内容都可以继续使用。';
     return '';
   }, [resolution]);
 
@@ -146,7 +147,7 @@ export function SharedResourceConflictDemo({ onClose }: { onClose: () => void })
                       <button onClick={() => { setResolution('keep'); setStage('resolved'); }} className="rounded-lg border border-line bg-panel px-3 py-2 text-xs hover:bg-raise">保留当前版本</button>
                       <button onClick={() => { setResolution('replace'); setVersion(14); setStage('resolved'); }} className="rounded-lg border border-line bg-panel px-3 py-2 text-xs hover:bg-raise">用我的修改替换</button>
                       {scenario.canMerge && <button onClick={beginMerge} className="rounded-lg bg-brand text-white px-3 py-2 text-xs hover:opacity-90">对比并合并</button>}
-                      {!scenario.canMerge && <span className="text-[11px] text-ink-faint self-center">二进制文件不支持在线合并</span>}
+                      {!scenario.canMerge && <button onClick={() => { setResolution('copy'); setStage('resolved'); }} className="rounded-lg border border-line bg-panel px-3 py-2 text-xs hover:bg-raise">另存为新文件</button>}
                     </div>
                   </div>
                 )}
@@ -177,7 +178,7 @@ export function SharedResourceConflictDemo({ onClose }: { onClose: () => void })
                 <div className="mt-4 space-y-3">
                   <HistoryRow version="12" title="共同基础版本" detail="林晓、周宁开始各自修改" status="基础版本" />
                   <HistoryRow version="13" title="周宁提交修改" detail="更新了项目共享文件 · 今天 10:32" status="当前版本" active />
-                  {stage !== 'editing' && <HistoryRow version={resolution === 'replace' || stage === 'resolved' ? '14' : '候选'} title={resolution === 'replace' ? '林晓提交并替换当前内容' : resolution === 'merge' ? '合并结果' : resolution === 'keep' ? '林晓的未采纳修改' : '林晓的修改候选'} detail="基于 Version 12 创建，原版本不被改写" status={stage === 'resolved' ? '新当前版本' : '待处理'} />}
+                  {stage !== 'editing' && <HistoryRow version={resolution === 'replace' || resolution === 'merge' ? '14' : resolution === 'copy' ? '副本' : '候选'} title={resolution === 'replace' ? '林晓提交并替换当前内容' : resolution === 'merge' ? '合并结果' : resolution === 'copy' ? '林晓另存为独立文件' : resolution === 'keep' ? '林晓的未采纳修改' : '林晓的修改候选'} detail="基于 Version 12 创建，原版本不被改写" status={resolution === 'copy' ? '独立文件' : resolution === 'keep' ? '未采纳' : stage === 'resolved' ? '新当前版本' : '待处理'} />}
                 </div>
               </section>
             </main>
