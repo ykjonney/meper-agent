@@ -169,24 +169,29 @@
 - **建议：** Attempt 创建时固定 `taskRevisionId`；Plan Version 激活不自动改变运行中 Attempt 的执行语义。Revision 迁移必须先安全停止旧执行并裁决外部副作用。
 - **影响：** Replanning 不会静默改变正在执行的任务定义；Acceptance Criteria 实质变化后需要重新验证。
 
-### PD-036：原始协作历史、摘要与项目记忆分层
+### PD-036：原始协作历史、Agent 上下文与项目记忆分层
 
-- **状态：Confirmed（核心原则） / Proposed（具体维护机制）**
-- **决策：** 原始聊天与协作历史作为可回溯的事实来源，不参与 Agent 上下文压缩，也不被摘要覆盖；摘要从历史中提炼并作为 Agent 可用上下文；Project Memory 与 Channel History Summary 分别承担项目长期知识和频道讨论连续性的职责。
+- **状态：Confirmed（核心原则） / Proposed（压缩细节）**
+- **决策：** 原始聊天与协作历史作为用户可见、可回溯的事实来源，不因 Agent 上下文压缩而改写或覆盖。Agent 使用有限的运行上下文；上下文达到阈值时，沿用普通会话的上下文压缩机制。Project Memory 独立承担项目长期知识维护，不是上下文压缩的副产品。
 - **影响：**
-  - Agent 不必把完整历史一次性注入上下文，但必须能在权限范围内检索完整历史。
-  - 摘要中的重要信息需要保留来源，必要时可回溯到原始消息、Thread、Activity、Work、Execution、Decision 和 Artifact。
-  - 跨频道理解通过检索相关频道摘要和原始历史完成；MVP 不额外维护 Project Activity Summary。
-  - 摘要、Memory 和原始历史不可互相替代；AI 摘要或推断不自动成为正式 Decision。
+  - Agent 不必把完整历史一次性注入上下文，但必须能在权限范围内检索原始历史。
+  - 压缩内容服务于后续 Agent 工作，不取代原始历史；重要信息应尽可能保留来源线索。
+  - 如果没有 Agent Execution 正在运行，新消息只进入原始历史，不因消息到达而单独启动模型压缩；后续执行时再结合已有压缩内容、近期消息和当前任务需要的信息构建上下文。
+  - 跨频道理解通过按需检索相关频道历史、工作记录和成果完成，不额外维护 Project Activity Summary 或独立的 Channel Summary 业务对象。
+  - AI 压缩内容或推断不自动成为正式 Decision 或 Project Memory。
   - 个人与团队的信息边界保持不变，个人上下文不会因 Agent 读取团队资料而自动进入团队历史。
 - **详细设计：** [Collaboration History & Agent Context Design](./collaboration-history-context-design.md)。
 
-### PD-037：Channel Summary 当前内容优先，历史按需回溯
+### PD-037：频道 Agent Context 沿用普通会话的上下文压缩机制
 
-- **状态：Confirmed（产品策略）**
-- **决策：** Channel Summary 是一份持续更新的频道摘要，重点帮助 Agent 理解频道背景、近期讨论、当前进展、已确认结论和待解决事项。随着讨论变化，摘要更新当前情况；不再持续占据篇幅的旧内容可以压缩为简要历史线索，Agent 需要时再检索原始历史。
-- **长期知识：** 讨论中形成且具有长期价值的结论，按 Project Memory 规则提议沉淀，不因近期摘要不再重点呈现而丢失。
-- **影响：** 原始历史不删除，仍可按权限检索。该策略只规定摘要内容如何取舍，不引入 Topic 对象、Topic ID、主题合并拆分或主题生命周期。
+- **状态：Confirmed（总体方向） / Proposed（具体策略）**
+- **决策：** 频道与普通个人会话一样，区分用户可见的原始历史和 Agent 实际使用的上下文。Agent 正在处理频道消息时，随着上下文增长达到阈值，再按普通会话的方式压缩；不建设独立的频道摘要维护系统。
+- **影响：**
+  - 原始频道消息始终保留为可回溯历史，不被压缩结果覆盖。
+  - 没有 Agent Execution 运行时，新消息不会单独触发模型压缩；下一次 Agent 执行时，再结合已有压缩内容、近期消息和当前任务构建上下文。
+  - 压缩内容应尽量保留后续工作所需的背景、重要结论、观点归属、未解决问题和进展；不足以支持判断时，Agent 可以回溯原始历史。
+  - 不引入 Topic 对象、Topic ID、主题合并拆分或主题生命周期，也不引入独立 Channel Summary 对象。
+  - 压缩阈值、保留多少近期消息、并发 Execution 如何隔离上下文等细节仍待验证。
 - **详细设计：** [Collaboration History & Agent Context Design](./collaboration-history-context-design.md)。
 
 ## Open Questions
@@ -206,8 +211,9 @@
 14. Task 多 Assignee、并行 Execution 和运行中 Task 的 Replanning 迁移策略。
 15. Verification Policy 的风险等级、默认策略、独立验证要求及组织可配置边界。
 16. Agent Local Plan 的持久化模型、层级深度和父 Task 验收映射。
-17. Channel Summary 的更新触发、摘要版本与来源范围如何维护。
-18. 跨频道检索如何识别同一问题在不同频道的讨论，以及如何处理摘要冲突和权限变化。
+17. 上下文压缩的阈值、近期消息保留范围、压缩内容版本与来源线索如何维护。
+18. 跨频道检索如何识别相关讨论，以及如何处理压缩内容冲突和权限变化。
+19. 同一频道内多个 Agent / Execution 并发时，各自上下文如何隔离，哪些已发布信息可以被其他执行读取。
 
 ## Change policy
 
