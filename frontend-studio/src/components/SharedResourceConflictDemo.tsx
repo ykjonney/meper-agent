@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
-  AlertTriangle, ArrowLeft, ArrowRight, Check, ChevronDown, Code2,
+  AlertTriangle, ArrowLeft, Check, Code2,
   FileImage, FileText, GitCompareArrows, History, LockKeyhole,
-  RotateCcw, Save, ShieldCheck, X,
+  RotateCcw, Save, ShieldCheck,
 } from 'lucide-react';
 
 type FileKind = 'document' | 'code' | 'binary';
@@ -143,8 +143,8 @@ export function SharedResourceConflictDemo({ onClose }: { onClose: () => void })
                       </div>
                     </div>
                     <div className="mt-4 flex flex-wrap gap-2">
-                      <button onClick={() => setResolution('keep')} className="rounded-lg border border-line bg-panel px-3 py-2 text-xs hover:bg-raise">保留当前版本</button>
-                      <button onClick={() => { setResolution('replace'); setVersion(14); }} className="rounded-lg border border-line bg-panel px-3 py-2 text-xs hover:bg-raise">用我的修改替换</button>
+                      <button onClick={() => { setResolution('keep'); setStage('resolved'); }} className="rounded-lg border border-line bg-panel px-3 py-2 text-xs hover:bg-raise">保留当前版本</button>
+                      <button onClick={() => { setResolution('replace'); setVersion(14); setStage('resolved'); }} className="rounded-lg border border-line bg-panel px-3 py-2 text-xs hover:bg-raise">用我的修改替换</button>
                       {scenario.canMerge && <button onClick={beginMerge} className="rounded-lg bg-brand text-white px-3 py-2 text-xs hover:opacity-90">对比并合并</button>}
                       {!scenario.canMerge && <span className="text-[11px] text-ink-faint self-center">二进制文件不支持在线合并</span>}
                     </div>
