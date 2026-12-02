@@ -3,8 +3,9 @@ import {
   ArrowLeft, ArrowRight, Bot, Check, ChevronDown, ChevronRight, FileText,
   FolderKanban, FolderOpen, LayoutGrid, LockKeyhole, MoreHorizontal,
   Plus, Search, Share2, Sparkles, Users, X, BookOpen, FileCode2,
-  FileSpreadsheet, Image as ImageIcon, ShieldCheck,
+  FileSpreadsheet, Image as ImageIcon, ShieldCheck, GitCompareArrows,
 } from 'lucide-react';
+import { SharedResourceConflictDemo } from './SharedResourceConflictDemo';
 
 type ProjectTab = 'overview' | 'knowledge' | 'artifacts' | 'agents' | 'members';
 
@@ -48,6 +49,7 @@ export function ProjectSpace({ onBackToChat }: { onBackToChat?: () => void }) {
   const [published, setPublished] = useState(false);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [showAllProjects, setShowAllProjects] = useState(false);
+  const [conflictDemoOpen, setConflictDemoOpen] = useState(false);
   const selected = projects.find((p) => p.id === selectedId);
   const filtered = useMemo(() => projects.filter((p) => (p.name + p.description).toLowerCase().includes(query.toLowerCase())), [query]);
   const preview = artifacts.find((a) => a.id === previewId);
@@ -176,7 +178,7 @@ export function ProjectSpace({ onBackToChat }: { onBackToChat?: () => void }) {
             )}
 
             {tab === 'artifacts' && (
-              <section><div className="flex items-center justify-between mb-4"><div><h2 className="font-semibold">共享成果</h2><p className="text-xs text-ink-faint mt-1">仅展示明确发布到此项目的成果</p></div><button onClick={() => setPublishOpen(true)} className="rounded-xl bg-brand text-white px-4 py-2.5 text-xs font-medium hover:opacity-90"><Share2 size={14} className="inline mr-1.5" />发布成果</button></div><ArtifactGrid onPreview={setPreviewId} /></section>
+              <section><div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4"><div><h2 className="font-semibold">共享成果</h2><p className="text-xs text-ink-faint mt-1">仅展示明确发布到此项目的成果</p></div><div className="flex items-center gap-2"><button onClick={() => setConflictDemoOpen(true)} className="rounded-xl border border-line bg-panel px-3 py-2.5 text-xs font-medium hover:bg-raise"><GitCompareArrows size={14} className="inline mr-1.5" />演示版本冲突</button><button onClick={() => setPublishOpen(true)} className="rounded-xl bg-brand text-white px-4 py-2.5 text-xs font-medium hover:opacity-90"><Share2 size={14} className="inline mr-1.5" />发布成果</button></div></div><ArtifactGrid onPreview={setPreviewId} /></section>
             )}
 
             {tab === 'agents' && (
@@ -214,6 +216,8 @@ export function ProjectSpace({ onBackToChat }: { onBackToChat?: () => void }) {
           </div>
         </div>
       )}
+
+      {conflictDemoOpen && <SharedResourceConflictDemo onClose={() => setConflictDemoOpen(false)} />}
 
       {showAllProjects && (
         <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4" onClick={() => setShowAllProjects(false)}>
