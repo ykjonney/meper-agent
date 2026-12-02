@@ -39,8 +39,6 @@ class ExecutionLog(BaseModel):
 
     # ── External-specific (source=api_key) ──
     api_key_id: str = Field(default="")
-    user_sub: str = Field(default="", description="终端用户 sub (回调验证模式)")
-    visitor_id: str = Field(default="", description="兼容模式访客标识")
     endpoint: str = Field(default="", description="逻辑端点，如 agents:invoke:stream")
 
     # ── IM-specific (source=im) ──
@@ -50,12 +48,26 @@ class ExecutionLog(BaseModel):
     status: str = Field(default="success", description="success | error")
     status_code: int = Field(default=0)
     latency_ms: int = Field(default=0, description="调用耗时（毫秒）")
+    llm_duration_ms: int = Field(default=0, description="LLM 调用总耗时（毫秒）")
+    tool_duration_ms: int = Field(default=0, description="工具执行总耗时（毫秒）")
+    other_duration_ms: int = Field(default=0, description="其他耗时（代码/框架延迟，= latency - llm - tool）")
+    ttft_ms: int = Field(default=0, description="首 token 延迟（毫秒，仅流式）")
 
     # ── Token consumption ──
     total_tokens: int = Field(default=0)
     input_tokens: int = Field(default=0)
     output_tokens: int = Field(default=0)
     llm_calls: int = Field(default=0)
+
+    # ── Process events（过程事件，ExecutionRecorder 产出）──
+    # 一次执行的过程流水账：request 边界/工具调用元数据/压缩/中断/错误。
+    # 与 messages 的分工：正文归 messages（这里只有 size/预览），过程归这里
+    # （messages 放不下时刻/耗时/请求边界）。IM 渠道与工作流节点没有
+    # messages 明细，events 是那里唯一的执行记录；会话删除后审计过程
+    # 仍存续（与本 collection "统计独立于会话" 的定位一致）。
+    # 上限由 recorder 保证（≤500 条 / 序列化 ≤16KB，超限丢中段工具事件
+    # 并自声明 events_truncated）。
+    events: list[dict[str, Any]] = Field(default_factory=list)
 
     # ── BSON date for TTL index ──
     timestamp: Any = Field(default_factory=utc_now)

@@ -14,6 +14,11 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   backend:
@@ -29,11 +34,15 @@ services:
       # Container-internal paths (backend uses these to access files)
       - WORKSPACES_CONTAINER_DIR=${WORKSPACES_CONTAINER_DIR:-/data/workspaces}
       - SKILLS_CONTAINER_DIR=${SKILLS_CONTAINER_DIR:-/data/skills}
+      - HOMES_CONTAINER_DIR=${HOMES_CONTAINER_DIR:-/data/homes}
       - KB_CONTAINER_DIR=${KB_CONTAINER_DIR:-/data/knowledge_bases}
+      - AVATARS_CONTAINER_DIR=${AVATARS_CONTAINER_DIR:-/data/avatars}
       # Host-side paths (passed to Docker daemon for sandbox bind mounts)
       - WORKSPACES_HOST_DIR=${WORKSPACES_HOST_DIR:-${HOME}/.agent-flow/workspaces}
       - SKILLS_HOST_DIR=${SKILLS_HOST_DIR:-${HOME}/.agent-flow/skills}
+      - HOMES_HOST_DIR=${HOMES_HOST_DIR:-${HOME}/.agent-flow/homes}
       - KB_HOST_DIR=${KB_HOST_DIR:-${HOME}/.agent-flow/knowledge_bases}
+      - AVATARS_HOST_DIR=${AVATARS_HOST_DIR:-${HOME}/.agent-flow/avatars}
       # Sandbox
       - SANDBOX_ENABLED=${SANDBOX_ENABLED:-true}
       - SANDBOX_IMAGE=${SANDBOX_IMAGE:-agent-sandbox:latest}
@@ -43,41 +52,84 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       # Workspaces — shared between backend and sandbox containers
       - ${WORKSPACES_HOST_DIR:-${HOME}/.agent-flow/workspaces}:${WORKSPACES_CONTAINER_DIR:-/data/workspaces}
-      # Skills — mounted read-only into sandbox containers
+      # Skills — 官方池（纯官方技能；沙箱挂载时整卷只读挂 /data/skills）
       - ${SKILLS_HOST_DIR:-${HOME}/.agent-flow/skills}:${SKILLS_CONTAINER_DIR:-/data/skills}
+      # Homes — 用户资产根（个人技能 {uid}/skills/，持久；沙箱挂载时仅挂
+      # 当前用户的 skills 子目录只读到 /data/user_skills，防跨用户泄漏）
+      - ${HOMES_HOST_DIR:-${HOME}/.agent-flow/homes}:${HOMES_CONTAINER_DIR:-/data/homes}
       - ${KB_HOST_DIR:-${HOME}/.agent-flow/knowledge_bases}:${KB_CONTAINER_DIR:-/data/knowledge_bases}
+      # Agent avatars
+      - ${AVATARS_HOST_DIR:-${HOME}/.agent-flow/avatars}:${AVATARS_CONTAINER_DIR:-/data/avatars}
     depends_on:
       mongodb:
         condition: service_started
       redis:
         condition: service_started
+      qdrant:
+        condition: service_started
     restart: unless-stopped
 
   celery-worker:
-    image: ${BACKEND_IMAGE:-deploy-backend}  # 复用 backend 镜像
-    build:
-      context: ../backend
-      dockerfile: Dockerfile
+    image: ${BACKEND_IMAGE:-deploy-backend}  # 复用 backend 镜像，不重复构建
     command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    healthcheck:
+      # Worker 不监听 8000 端口，覆盖镜像默认的 HTTP 检查（恒失败 → unhealthy 误报），
+      # 改用 celery inspect ping 经 broker 真实验证 worker 存活。
+      test: ["CMD", "celery", "-A", "app.workers.celery_app", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s # inspect ping 走 broker 往返，timeout 需大于镜像默认的 5s
+      start_period: 30s # 留出 worker 启动并注册到 broker 的时间
+      retries: 3
     env_file:
       - .env
     environment:
       - WORKSPACES_CONTAINER_DIR=${WORKSPACES_CONTAINER_DIR:-/data/workspaces}
       - SKILLS_CONTAINER_DIR=${SKILLS_CONTAINER_DIR:-/data/skills}
+      - HOMES_CONTAINER_DIR=${HOMES_CONTAINER_DIR:-/data/homes}
       - KB_CONTAINER_DIR=${KB_CONTAINER_DIR:-/data/knowledge_bases}
+      - AVATARS_CONTAINER_DIR=${AVATARS_CONTAINER_DIR:-/data/avatars}
       - WORKSPACES_HOST_DIR=${WORKSPACES_HOST_DIR:-${HOME}/.agent-flow/workspaces}
       - SKILLS_HOST_DIR=${SKILLS_HOST_DIR:-${HOME}/.agent-flow/skills}
+      - HOMES_HOST_DIR=${HOMES_HOST_DIR:-${HOME}/.agent-flow/homes}
       - KB_HOST_DIR=${KB_HOST_DIR:-${HOME}/.agent-flow/knowledge_bases}
+      - AVATARS_HOST_DIR=${AVATARS_HOST_DIR:-${HOME}/.agent-flow/avatars}
       - SANDBOX_ENABLED=${SANDBOX_ENABLED:-true}
       - SANDBOX_IMAGE=${SANDBOX_IMAGE:-agent-sandbox:latest}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${WORKSPACES_HOST_DIR:-${HOME}/.agent-flow/workspaces}:${WORKSPACES_CONTAINER_DIR:-/data/workspaces}
       - ${SKILLS_HOST_DIR:-${HOME}/.agent-flow/skills}:${SKILLS_CONTAINER_DIR:-/data/skills}
+      - ${HOMES_HOST_DIR:-${HOME}/.agent-flow/homes}:${HOMES_CONTAINER_DIR:-/data/homes}
       - ${KB_HOST_DIR:-${HOME}/.agent-flow/knowledge_bases}:${KB_CONTAINER_DIR:-/data/knowledge_bases}
+      # Agent avatars
+      - ${AVATARS_HOST_DIR:-${HOME}/.agent-flow/avatars}:${AVATARS_CONTAINER_DIR:-/data/avatars}
     depends_on:
-      - redis
-      - mongodb
+      backend:
+        condition: service_started
+      redis:
+        condition: service_started
+      mongodb:
+        condition: service_started
+      qdrant:
+        condition: service_started
+    restart: unless-stopped
+
+  celery-beat:
+    # Celery beat 调度器：周期派发任务（Human 节点超时巡检、工作区清理等）。
+    # 复用 backend 镜像，不重复构建。
+    image: ${BACKEND_IMAGE:-deploy-backend}
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=info"]
+    healthcheck:
+      # beat 是调度器，不响应 celery inspect ping，容器级无廉价有效的卡死检测；
+      # 主进程崩溃已由 restart: unless-stopped 兜底。禁用镜像默认 HTTP 检查以消除误报。
+      disable: true
+    env_file:
+      - .env
+    depends_on:
+      backend:
+        condition: service_started
+      redis:
+        condition: service_started
     restart: unless-stopped
 
   mongodb:
@@ -85,10 +137,10 @@ services:
     # MongoDB 8.x refuses to start without an explicit upgrade procedure.
     image: mongo:7.0
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"   # 仅本机（mongosh 运维）；勿暴露公网
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-agentflow}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-changeme}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?请在 deploy/.env 设置 MONGO_ROOT_PASSWORD}
       MONGO_INITDB_DATABASE: agent_flow
     volumes:
       - ${MONGODB_DATA_DIR:-${HOME}/.agent-flow/mongodb}:/data/db
@@ -98,11 +150,21 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"     # 仅本机；勿暴露公网
     command: redis-server /usr/local/etc/redis/redis.conf
     volumes:
       - ${REDIS_DATA_DIR:-${HOME}/.agent-flow/redis}:/data
       - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    restart: unless-stopped
+
+  qdrant:
+    # Pin to >=1.10 — built-in BM25 sparse instantiation for hybrid search.
+    image: qdrant/qdrant:v1.13.2
+    ports:
+      - "127.0.0.1:6333:6333"   # REST（仅本机；勿暴露公网）
+      - "127.0.0.1:6334:6334"   # gRPC
+    volumes:
+      - ${QDRANT_DATA_DIR:-${HOME}/.agent-flow/qdrant}:/qdrant/storage
     restart: unless-stopped
 
   # One-time init service: create admin user
@@ -132,10 +194,17 @@ services:
 
   # Sandbox image — built but not run as a service.
   # Build with: docker compose build sandbox
+  # lean default variant; for the Node.js/scipy superset build separately:
+  #   make build-sandbox-full
+  # Constrained networks can switch mirrors via env (e.g. APT_MIRROR=mirrors.aliyun.com).
   sandbox:
+    # 沙盒执行镜像：SANDBOX_IMAGE 指向私有仓库（如 harbor/agent-flow-sandbox:dev）
+    # 时 compose pull 直接拉取；本地名字（agent-sandbox:latest）则需 make build-sandbox
     build:
       context: ..
       dockerfile: deploy/Dockerfile.sandbox
-    image: ${SANDBOX_IMAGE:-agent-sandbox:latest}
-    profiles:
-      - tools
+      target: lite
+      args:
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: ${SANDBOX_IMAGE:-agent-sandbox:latest}   # 私有仓库部署在 .env 指定远端 tag；本地默认需 make build-sandbox

@@ -15,6 +15,7 @@ export interface McpConnection {
   id: string
   name: string
   description: string
+  category_id: string
   url: string
   protocol: string
   auth_type: McpAuthType
@@ -32,6 +33,7 @@ export interface McpConnection {
 export interface McpConnectionCreateInput {
   name: string
   description?: string
+  category_id?: string
   url: string
   protocol?: string
   auth_type?: McpAuthType
@@ -47,6 +49,7 @@ export interface McpConnectionListParams {
   page_size?: number
   name?: string
   status?: ConnectionStatus
+  category_id?: string
 }
 
 export interface McpConnectionListResponse {
@@ -87,6 +90,7 @@ export const mcpApi = {
         page_size: params.page_size ?? 20,
         ...(params.name ? { name: params.name } : {}),
         ...(params.status ? { status: params.status } : {}),
+        ...(params.category_id ? { category_id: params.category_id } : {}),
       },
     })
     return res.data

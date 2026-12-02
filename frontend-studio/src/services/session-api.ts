@@ -16,6 +16,10 @@ export interface Session {
   status: string
   message_count: number
   total_tokens?: number
+  /** 非空 = 本地接入会话（绑定 LOCAL_WORKSPACE_ROOT 白名单内相对目录） */
+  local_dir?: string
+  /** 草稿预览会话——以 agent 草稿层执行（创建时记录，服务端延续） */
+  preview_draft?: boolean
   created_at: string
   updated_at: string
 }
@@ -25,6 +29,8 @@ export interface MessageRecord {
   session_id: string
   role: 'user' | 'agent'
   content: string
+  /** 本轮执行请求 id——消息级反馈（§8.2）的轮次键 */
+  request_id?: string
   /** Structured timeline events stored in agent messages */
   timeline_entries: TimelineEntryData[]
   /** File IDs attached to this message */
@@ -71,6 +77,11 @@ export interface TimelineEntryData {
   content?: string
   tool_name?: string
   args?: Record<string, unknown>
+  /** For tool_call: the LLM-assigned call id (links to tool_result.tool_call_id). */
+  id?: string
+  /** For tool_result: the LLM-assigned id linking back to its tool_call.
+   *  Used to pair parallel same-name calls instead of matching by tool_name. */
+  tool_call_id?: string
   /** For tool_result: structured success/error status from backend. */
   status?: 'success' | 'error'
   /** For interrupt entries: discriminates clarification vs workflow_confirmation. */

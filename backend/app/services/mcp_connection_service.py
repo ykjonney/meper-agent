@@ -129,6 +129,7 @@ class McpConnectionService:
             "_id": generate_id("mcp"),
             "name": data["name"],
             "description": data.get("description", ""),
+            "category_id": data.get("category_id", ""),
             "url": data["url"],
             "protocol": data.get("protocol", "streamable-http"),
             "auth_type": data.get("auth_type", "none"),
@@ -156,6 +157,19 @@ class McpConnectionService:
             raise
 
         logger.info("mcp_connection_created", connection_id=doc["_id"], name=doc["name"])
+
+        # 创建后自动连接并同步工具镜像：运行时（mcp_tool_cache）只从 DB
+        # 镜像构造工具，这里是一次性把"验证过的工具白名单"写进去的入口。
+        # 失败不阻断创建（可能网络抖动）——连接保留、无镜像，运行时跳过
+        # 该连接的工具，用户可在管理界面手动重新同步。
+        try:
+            await McpConnectionService.discover_tools(doc["_id"])
+        except Exception as exc:
+            logger.warning(
+                "mcp_auto_discover_failed",
+                connection_id=doc["_id"], name=doc["name"], error=str(exc),
+            )
+
         return doc
 
     @staticmethod
@@ -172,6 +186,7 @@ class McpConnectionService:
         page_size: int = 20,
         name: str | None = None,
         status: str | None = None,
+        category_id: str | None = None,
     ) -> tuple[list[dict], int]:
         """List MCP connections with pagination and optional filtering.
 
@@ -184,6 +199,8 @@ class McpConnectionService:
             filter_query["name"] = {"$regex": re.escape(name), "$options": "i"}
         if status:
             filter_query["status"] = status
+        if category_id:
+            filter_query["category_id"] = category_id
 
         total = await col.count_documents(filter_query)
         cursor = (
@@ -234,6 +251,7 @@ class McpConnectionService:
         set_fields = {
             "name": data.get("name", existing["name"]),
             "description": data.get("description", existing.get("description", "")),
+            "category_id": data.get("category_id", existing.get("category_id", "")),
             "url": data.get("url", existing["url"]),
             "protocol": data.get("protocol", existing.get("protocol", "streamable-http")),
             "auth_type": data.get("auth_type", existing.get("auth_type", "none")),

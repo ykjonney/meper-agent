@@ -22,6 +22,7 @@ DEFAULT_SYSTEM_ROLE_PERMISSIONS: dict[str, list[str]] = {
         "agent:read", "agent:write", "agent:invoke",
         "workflow:read", "workflow:write",
         "tool:read", "tool:write",
+        "application:read", "application:write",
         "mcp:read", "mcp:write",
         "skill:read", "skill:write",
         "task:read", "task:write", "task:invoke",
@@ -29,29 +30,48 @@ DEFAULT_SYSTEM_ROLE_PERMISSIONS: dict[str, list[str]] = {
         "execution:read:all", "execution:read:own",
         "apikey:manage", "settings:manage",
         "model:read", "model:write",
+        "trigger:read", "trigger:write", "trigger:manage",
+        "channel:read", "channel:write",
+        "local_workspace:write",
     ],
     "developer": [
         "agent:read", "agent:write", "agent:invoke",
         "workflow:read", "workflow:write",
-        "tool:read",
-        "mcp:read",
+        "tool:read", "tool:write",
+        "application:read", "application:write",
+        "mcp:read", "mcp:write",
         "skill:read", "skill:write",
         "task:read", "task:write",
         "knowledge:read", "knowledge:write",
         "execution:read:own",
         "model:read",
+        "trigger:read", "trigger:write",
+        "channel:read", "channel:write",
+        "local_workspace:write",
     ],
     "operator": [
         "agent:read", "agent:invoke",
         "task:read",
         "execution:read:own",
+        "knowledge:read",  # 权限原则：平台资源只读浏览对全员开放（管理仍限 admin/developer）
+        "tool:read", "mcp:read",  # 权限原则：平台资源只读浏览对全员开放
         "model:read",
     ],
     "viewer": [
         "agent:read",
+        # 会话/对话是登录用户基础能力（studio 会话首页对全员开放），
+        # invoke 权限随之全员授予。
+        "agent:invoke",
         "task:read",
+        "execution:read:own",  # 个人数据（自己的执行日志）：登录即可读
+        "knowledge:read",  # 权限原则：平台资源只读浏览对全员开放
+        "tool:read", "mcp:read",  # 权限原则：平台资源只读浏览对全员开放
         "model:read",
     ],
+    # 外部终端用户（client 自助授权自动开通）：无任何管理端权限键。
+    # 这类账号只经 ext API（API Key + introspection）访问，不走 RBAC；
+    # 空权限列表同时确保它们即使拿到 JWT 也进不了任何管理页面。
+    "ext_user": [],
 }
 
 # Display metadata for system roles
@@ -60,6 +80,7 @@ SYSTEM_ROLE_META: dict[str, dict[str, str]] = {
     "developer": {"display_name": "开发者", "description": "可以创建和管理 Agent、工作流、工具"},
     "operator": {"display_name": "运营者", "description": "可以调用 Agent 并查看自己的执行日志"},
     "viewer": {"display_name": "查看者", "description": "只读权限，仅可查看 Agent 和模型"},
+    "ext_user": {"display_name": "外部用户", "description": "外部系统终端用户，经 client 自助授权自动开通，无管理端权限"},
 }
 
 # All available permission keys (for the /roles/permissions endpoint)
@@ -68,6 +89,7 @@ ALL_PERMISSION_KEYS: list[str] = [
     "agent:read", "agent:write", "agent:invoke",
     "workflow:read", "workflow:write",
     "tool:read", "tool:write",
+    "application:read", "application:write",
     "mcp:read", "mcp:write",
     "skill:read", "skill:write",
     "task:read", "task:write", "task:invoke",
@@ -75,7 +97,78 @@ ALL_PERMISSION_KEYS: list[str] = [
     "execution:read:all", "execution:read:own",
     "apikey:manage", "settings:manage",
     "model:read", "model:write",
+    "trigger:read", "trigger:write", "trigger:manage",
+    "channel:read", "channel:write",
+    "local_workspace:write",
 ]
+
+# ---------------------------------------------------------------------------
+# One-time data migrations (marker-guarded)
+#
+# init_system_roles() never touches existing role documents, so roles
+# materialized by older code keep stale permission lists forever. Each
+# backfill below patches a known gap exactly once per database — the marker
+# prevents re-adding permissions an admin may have deliberately removed
+# afterwards via the role editor.
+# ---------------------------------------------------------------------------
+
+_MIGRATION_COLLECTION = "schema_migrations"
+
+# v1: application:read/write were absent from DEFAULT_SYSTEM_ROLE_PERMISSIONS
+# when admin/developer were first written to MongoDB, leaving even admins
+# without the "create application" button.
+_BACKFILL_V1_MARKER = "backfill_application_perms_v1"
+_BACKFILL_V1_TARGETS: dict[str, list[str]] = {
+    "admin": ["application:read", "application:write"],
+    "developer": ["application:read", "application:write"],
+}
+
+# v2: 权限原则重构（§7.6）——个人数据放开 + 平台资源只读全员开放：
+# - viewer 缺 execution:read:own（自己的执行日志是个人数据，登录即可读）
+# - operator/viewer 缺 knowledge:read（知识库只读浏览对全员开放，管理仍限管理角色）
+_BACKFILL_V2_MARKER = "backfill_user_scoped_perms_v2"
+_BACKFILL_V2_TARGETS: dict[str, list[str]] = {
+    "viewer": ["execution:read:own", "knowledge:read"],
+    "operator": ["knowledge:read"],
+}
+
+# v3: RBAC 迁移（require_any_role → require_permission）引入的回归修复：
+# - developer 丢 tool:write/mcp:write（工具/MCP 管理能力回归，角色描述承诺可管理）
+# - operator/viewer 丢 tool:read/mcp:read（平台资源只读浏览对全员开放原则）
+_BACKFILL_V3_MARKER = "backfill_tool_mcp_perms_v3"
+_BACKFILL_V3_TARGETS: dict[str, list[str]] = {
+    "developer": ["tool:write", "mcp:write"],
+    "operator": ["tool:read", "mcp:read"],
+    "viewer": ["tool:read", "mcp:read"],
+}
+
+# v4: 定时任务（triggers）模块首次接入 RBAC：
+# - admin 缺 trigger:read/write/manage（manage=查看+管理所有用户的定时任务，
+#   修复调度器扫全库但 admin 界面看不到他人 trigger 的盲区）
+# - developer 缺 trigger:read/write（定时任务是工作流编排的延伸能力）
+_BACKFILL_V4_MARKER = "backfill_trigger_perms_v4"
+_BACKFILL_V4_TARGETS: dict[str, list[str]] = {
+    "admin": ["trigger:read", "trigger:write", "trigger:manage"],
+    "developer": ["trigger:read", "trigger:write"],
+}
+
+# v5: 消息渠道（channels）模块从 admin-only 迁移 RBAC：
+# - admin/developer 缺 channel:read/write（渠道接入是平台级外部连接配置，
+#   与工具/MCP 管理同类；operator/viewer 默认不开放，可经自定义角色授予）
+_BACKFILL_V5_MARKER = "backfill_channel_perms_v5"
+_BACKFILL_V5_TARGETS: dict[str, list[str]] = {
+    "admin": ["channel:read", "channel:write"],
+    "developer": ["channel:read", "channel:write"],
+}
+
+# v6: 本地接入（workspace 重设计）：local_workspace:write 首次进入权限键——
+# admin/developer 可绑定本地目录会话（需配合 LOCAL_WORKSPACE_ROOT 启用）；
+# operator/viewer 默认不开放（触及宿主文件系统，能力敏感），可经自定义角色授予
+_BACKFILL_V6_MARKER = "backfill_local_workspace_perm_v6"
+_BACKFILL_V6_TARGETS: dict[str, list[str]] = {
+    "admin": ["local_workspace:write"],
+    "developer": ["local_workspace:write"],
+}
 
 
 class RoleService:
@@ -140,6 +233,97 @@ class RoleService:
                     )
 
         logger.info("system_roles_initialized")
+
+    @staticmethod
+    async def backfill_system_role_permissions() -> None:
+        """One-time migration: patch permission keys missing from system roles
+        that were materialized by older code.
+
+        Marker-guarded so it runs at most once per database. The marker is
+        only written after a successful patch, so a failed run retries on the
+        next startup. Affected roles' Redis caches are invalidated so the fix
+        is visible immediately instead of after the 1h TTL.
+        """
+        markers = get_database()[_MIGRATION_COLLECTION]
+        if await markers.find_one({"_id": _BACKFILL_V1_MARKER}) is not None:
+            return
+
+        col = RoleService._collection()
+        patched: list[str] = []
+        for role_name, missing in _BACKFILL_V1_TARGETS.items():
+            result = await col.update_one(
+                {"name": role_name, "role_type": RoleType.SYSTEM.value},
+                {"$addToSet": {"permissions": {"$each": missing}}},
+            )
+            if result.modified_count > 0:
+                patched.append(role_name)
+
+        # Record the marker even when nothing needed patching (fresh installs
+        # already get the correct defaults from init_system_roles).
+        await markers.update_one(
+            {"_id": _BACKFILL_V1_MARKER},
+            {
+                "$set": {
+                    "executed_at": utc_now().isoformat(),
+                    "patched_roles": patched,
+                }
+            },
+            upsert=True,
+        )
+
+        for role_name in patched:
+            await RoleService.invalidate_cache(role_name)
+
+        logger.info(
+            "role_permissions_backfilled marker={} patched_roles={}",
+            _BACKFILL_V1_MARKER,
+            patched,
+        )
+
+    @staticmethod
+    async def run_all_system_role_backfills() -> None:
+        """Run all one-time system-role permission backfills (v1→v5).
+
+        bootstrap 启动时调用。数据（marker + targets）集中在本模块，调用方
+        无需用字面量重写一份（避免与常量漂移）。每个迁移 marker-guarded，
+        各自最多执行一次。
+        """
+        await RoleService.backfill_system_role_permissions()  # v1
+        await RoleService._backfill_permissions(_BACKFILL_V2_MARKER, _BACKFILL_V2_TARGETS)
+        await RoleService._backfill_permissions(_BACKFILL_V3_MARKER, _BACKFILL_V3_TARGETS)
+        await RoleService._backfill_permissions(_BACKFILL_V4_MARKER, _BACKFILL_V4_TARGETS)
+        await RoleService._backfill_permissions(_BACKFILL_V5_MARKER, _BACKFILL_V5_TARGETS)
+        await RoleService._backfill_permissions(_BACKFILL_V6_MARKER, _BACKFILL_V6_TARGETS)
+
+    @staticmethod
+    async def _backfill_permissions(
+        marker: str, targets: dict[str, list[str]],
+    ) -> None:
+        """Generic marker-guarded permission backfill (shared by v1/v2)."""
+        markers = get_database()[_MIGRATION_COLLECTION]
+        if await markers.find_one({"_id": marker}) is not None:
+            return
+
+        col = RoleService._collection()
+        patched: list[str] = []
+        for role_name, missing in targets.items():
+            result = await col.update_one(
+                {"name": role_name, "role_type": RoleType.SYSTEM.value},
+                {"$addToSet": {"permissions": {"$each": missing}}},
+            )
+            if result.modified_count > 0:
+                patched.append(role_name)
+
+        await markers.update_one(
+            {"_id": marker},
+            {"$set": {"executed_at": utc_now().isoformat(), "patched_roles": patched}},
+            upsert=True,
+        )
+
+        for role_name in patched:
+            await RoleService.invalidate_cache(role_name)
+
+        logger.info("role_permissions_backfilled marker={} patched_roles={}", marker, patched)
 
     # ------------------------------------------------------------------
     # Read operations

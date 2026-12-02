@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from app.models.task import TaskStatus, utc_now
 from app.services.task_recovery import (
-    _execute_timeout_action,
+    execute_timeout_action,
     recover_orphan_running_tasks,
     recover_waiting_human_tasks,
 )
@@ -68,16 +68,17 @@ class TestRecoverWaitingHumanTasks:
             mock_db.return_value = {"tasks": mock_collection}
             mock_collection.find = MagicMock(return_value=mock_cursor)
 
-            with patch("app.services.task_recovery._execute_timeout_action", new_callable=AsyncMock) as mock_action:
+            with patch("app.services.task_recovery.execute_timeout_action", new_callable=AsyncMock) as mock_action:
                 await recover_waiting_human_tasks()
                 mock_action.assert_called_once_with(
                     task_id="task_timeout",
                     timeout_action="auto_approve",
+                    checkpoint=task_doc["checkpoint"],
                 )
 
     @pytest.mark.asyncio
     async def test_recover_non_timed_out_task(self) -> None:
-        """Non-timed-out task → restart timeout monitor with remaining time."""
+        """Non-timed-out task → left for the periodic sweep task, no action here."""
         now = utc_now()
         future_deadline = now + timedelta(minutes=5)
 
@@ -98,12 +99,10 @@ class TestRecoverWaitingHumanTasks:
             mock_db.return_value = {"tasks": mock_collection}
             mock_collection.find = MagicMock(return_value=mock_cursor)
 
-            with patch("app.services.task_recovery._restart_timeout_monitor", new_callable=AsyncMock) as mock_restart:
+            with patch("app.services.task_recovery.execute_timeout_action", new_callable=AsyncMock) as mock_action:
                 await recover_waiting_human_tasks()
-                mock_restart.assert_called_once()
-                # Verify remaining_ms is positive
-                call_kwargs = mock_restart.call_args.kwargs
-                assert call_kwargs["timeout_ms"] > 0
+                # 未超时 → 不立即执行 timeout_action（交给周期巡检）
+                mock_action.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_recover_no_timeout_configured(self) -> None:
@@ -125,18 +124,14 @@ class TestRecoverWaitingHumanTasks:
             mock_db.return_value = {"tasks": mock_collection}
             mock_collection.find = MagicMock(return_value=mock_cursor)
 
-            with (
-                patch("app.services.task_recovery._execute_timeout_action", new_callable=AsyncMock) as mock_action,
-                patch("app.services.task_recovery._restart_timeout_monitor", new_callable=AsyncMock) as mock_restart,
-            ):
+            with patch("app.services.task_recovery.execute_timeout_action", new_callable=AsyncMock) as mock_action:
                 await recover_waiting_human_tasks()
-                # Neither action should be called
+                # No timeout configured → no action
                 mock_action.assert_not_called()
-                mock_restart.assert_not_called()
 
 
 class TestExecuteTimeoutAction:
-    """Test _execute_timeout_action helper."""
+    """Test execute_timeout_action helper."""
 
     @pytest.mark.asyncio
     async def test_auto_approve_transitions_to_running(self) -> None:
@@ -145,7 +140,7 @@ class TestExecuteTimeoutAction:
             patch("app.services.task_service.TaskService.transition_task", new_callable=AsyncMock) as mock_transition,
             patch("app.services.task_service.TaskService.resume_task_execution") as mock_resume,
         ):
-            await _execute_timeout_action("task_1", "auto_approve")
+            await execute_timeout_action("task_1", "auto_approve")
 
             mock_transition.assert_called_once()
             call_kwargs = mock_transition.call_args.kwargs
@@ -159,7 +154,7 @@ class TestExecuteTimeoutAction:
             patch("app.services.task_service.TaskService.transition_task", new_callable=AsyncMock) as mock_transition,
             patch("app.services.task_service.TaskService.resume_task_execution") as mock_resume,
         ):
-            await _execute_timeout_action("task_1", "fail")
+            await execute_timeout_action("task_1", "fail")
 
             mock_transition.assert_called_once()
             call_kwargs = mock_transition.call_args.kwargs
@@ -173,7 +168,7 @@ class TestExecuteTimeoutAction:
             patch("app.services.task_service.TaskService.transition_task", new_callable=AsyncMock) as mock_transition,
             patch("app.services.task_service.TaskService.resume_task_execution") as mock_resume,
         ):
-            await _execute_timeout_action("task_1", "auto_skip")
+            await execute_timeout_action("task_1", "auto_skip")
 
             mock_transition.assert_called_once()
             call_kwargs = mock_transition.call_args.kwargs
@@ -246,3 +241,79 @@ class TestRecoverOrphanRunningTasks:
                 find_kwargs = mock_collection.find.call_args.args[0]
                 assert "updated_at" in find_kwargs
                 assert "$lt" in find_kwargs["updated_at"]
+
+    @pytest.mark.asyncio
+    async def test_orphan_failed_clears_checkpoint(self) -> None:
+        """孤儿任务标记 failed 时必须同时清空 checkpoint——残留的
+        paused_at_node 会让前端把暂停过的人工审批节点误显示为「审批中」。"""
+        from app.services.task_recovery import _mark_orphan_running_failed
+
+        mock_collection = MagicMock()
+        mock_collection.update_one = AsyncMock(
+            return_value=MagicMock(matched_count=1)
+        )
+        with patch("app.services.task_recovery.get_database") as mock_db:
+            mock_db.return_value = {"tasks": mock_collection}
+            await _mark_orphan_running_failed(
+                task_id="task_orphan_ckpt",
+                node_id="node_human_1",
+                node_type="human",
+            )
+
+        update_filter, update_doc = mock_collection.update_one.await_args.args
+        assert update_filter == {
+            "_id": "task_orphan_ckpt",
+            "status": TaskStatus.RUNNING.value,
+        }
+        assert update_doc["$set"]["status"] == TaskStatus.FAILED.value
+        assert update_doc["$set"]["checkpoint"] is None
+
+
+class TestRedispatchOrphanPending:
+    """孤儿 PENDING 重派：查询条件排除未到期任务 + delay 派发 + touch updated_at。"""
+
+    @pytest.mark.asyncio
+    async def test_query_excludes_future_scheduled(self) -> None:
+        """查询必须含 scheduled_at 条件——未到期的合法待执行任务不得被拉起。"""
+        from app.services.task_recovery import redispatch_orphan_pending_tasks
+
+        mock_collection = MagicMock()
+        mock_cursor = MagicMock()
+        mock_cursor.limit.return_value = mock_cursor
+        mock_cursor.to_list = AsyncMock(return_value=[])
+        mock_collection.find.return_value = mock_cursor
+
+        with patch("app.services.task_recovery.get_database") as mock_db:
+            mock_db.return_value = {"tasks": mock_collection}
+            count = await redispatch_orphan_pending_tasks(idle_seconds=60, limit=50)
+
+        assert count == 0
+        query = mock_collection.find.call_args.args[0]
+        assert query["status"] == TaskStatus.PENDING.value
+        assert "updated_at" in query and "$lt" in query["updated_at"]
+        # scheduled_at 条件：null/缺失 或 已到期
+        assert {"scheduled_at": None} in query["$or"]
+        assert {"scheduled_at": {"$lte": query["$or"][1]["scheduled_at"]["$lte"]}} in query["$or"]
+
+    @pytest.mark.asyncio
+    async def test_redispatch_delays_and_touches_updated_at(self) -> None:
+        """每个孤儿任务 delay 一次 + touch updated_at（自愈循环时钟重置）。"""
+        from app.services.task_recovery import redispatch_orphan_pending_tasks
+
+        orphans = [{"_id": "task_a"}, {"_id": "task_b"}]
+        mock_collection = MagicMock()
+        mock_cursor = MagicMock()
+        mock_cursor.to_list = AsyncMock(return_value=orphans)
+        mock_collection.find.return_value = mock_cursor
+        mock_collection.update_one = AsyncMock()
+
+        with (
+            patch("app.services.task_recovery.get_database") as mock_db,
+            patch("app.workers.tasks.workflow_execution.run_workflow_task") as mock_task,
+        ):
+            mock_db.return_value = {"tasks": mock_collection}
+            count = await redispatch_orphan_pending_tasks(idle_seconds=60)
+
+        assert count == 2
+        assert mock_task.delay.await_count if hasattr(mock_task.delay, "await_count") else mock_task.delay.call_count == 2
+        assert mock_collection.update_one.await_count == 2

@@ -47,17 +47,21 @@ CHANNEL_WECOM_LONG_CONNECTION_ENABLED=false
 CHANNEL_CONNECTION_RECONNECT_INTERVAL=10
 ```
 
-设为 `false` 时,该平台的前端创建表单不会显示"长连接"选项,只能用 webhook。
+设为 `false` 时,studio 消息渠道卡片会提示"当前部署未启用该平台长连接",API 也不再
+接受该平台的 long_connection 模式。
 
-### 创建 channel 时选择模式
+### studio 消息渠道页
 
-后台 → 渠道 → 新建 Channel:
-1. 选平台(飞书 / 钉钉)
-2. **接收模式** 选 **长连接(免公网)**
-3. 填平台凭据(见下方各平台章节)
-4. 绑定 Agent → 创建
+studio → 消息渠道(仅 admin 可见)把平台类型固定为**飞书 / 钉钉**两组(无自定义平台),
+每个平台下可创建**多个渠道实例**(如多个飞书应用,各绑一个 agent、独立凭据)。点分组
+右上「新增接入」填极简表单即可:
 
-前端列表会显示一个圆点指示连接状态(绿色=已连接,灰色=已断开)。
+1. 绑定 Agent(实例名自动取「平台 · 智能体」)
+2. 填必填凭据(见下方各平台章节;选填项长连接模式不需要,不展示)
+3. 保存 — 接收模式固定**长连接(免公网)**
+
+实例行会显示一个圆点指示连接状态(绿色=已连接,灰色=已断开),并提供启用/停用开关、
+编辑、删除(软删除,历史会话保留);连续失败自动降级后可点「重置」恢复。
 
 ---
 
@@ -92,16 +96,14 @@ CHANNEL_CONNECTION_RECONNECT_INTERVAL=10
 
 ### 第 5 步:后台配置 channel
 
-1. 后台 → 渠道 → 新建 Channel
-2. 平台选 **飞书**
-3. **接收模式** 选 **长连接(免公网)**
-4. 凭据:
+1. studio → 消息渠道 → 飞书分组 → 「新增接入」
+2. 凭据:
    - App ID = `cli_xxx`
    - App Secret = 飞书给的 secret
-   - Verification Token / Encrypt Key:**长连接模式不需要**(留空)
-5. 绑定 Agent → 创建
+   - Verification Token / Encrypt Key:**长连接模式不需要**(不展示)
+3. 绑定 Agent → 完成配置
 
-创建后,后端 FastAPI 进程会自动启动一个 WebSocket 连接到飞书。列表里看到绿色圆点
+创建后,后端 FastAPI 进程会自动启动一个 WebSocket 连接到飞书。卡片上看到绿色圆点
 "已连接"即表示连接成功。
 
 ### 第 6 步:测试
@@ -153,14 +155,12 @@ INFO  agent invoked, reply sent
 
 ### 第 4 步:后台配置 channel
 
-1. 后台 → 渠道 → 新建 Channel
-2. 平台选 **钉钉**
-3. **接收模式** 选 **长连接(免公网)**
-4. 凭据:
+1. studio → 消息渠道 → 钉钉分组 → 「新增接入」
+2. 凭据:
    - App Key = `dingxxx`
    - App Secret = 钉钉给的 secret
-   - Webhook URL:**长连接模式不需要**(留空)
-5. 绑定 Agent → 创建
+   - Webhook URL:**长连接模式不需要**(不展示)
+3. 绑定 Agent → 完成配置
 
 ### 第 5 步:测试
 
@@ -214,6 +214,9 @@ Celery worker 进程
 
 ## 切换模式
 
+> studio 固定渠道卡片不暴露接收模式切换(新配置一律长连接)。以下切换操作面向
+> 保留的旧管理端渠道页,或直接调 PATCH API。
+
 ### webhook → 长连接
 
 后台编辑 channel,接收模式改成"长连接",保存。manager 自动:
@@ -235,6 +238,41 @@ Celery worker 进程
   `long_connection_disconnected` / `not_long_connection`)
 - **后端日志**:搜索 `connection_started` / `connection_failed` / `connection_stopped`
 - **事件处理**:与 webhook 模式共享 `inbound_event_logs` 集合,可统一监控
+
+---
+
+## 会话与多轮记忆
+
+IM 侧一个聊天窗口 ↔ agent 侧一条持续会话(对齐 Coze / OpenClaw 等产品惯例):
+
+- **会话域**:身份编码为 `channel:{channel_id}:{platform_chat_id}`。单聊 =
+  每个窗口一条连续会话;群聊 = 全群共享一条对话流(群内所有人上下文互通)。
+- **会话延续**:处理消息时复用该身份域内最近活跃的 session,与 Web 端
+  多轮对话走完全相同的链路(checkpointer 历史、per-session token 预算、
+  llm_summary 压缩自动生效)。
+- **空闲重置**:`CHANNEL_SESSION_IDLE_RESET_MINUTES`(默认 24 小时)内没有
+  新消息则自动开新会话;设为 `0` 表示永不因空闲重置。
+- **最大寿命**:`CHANNEL_SESSION_MAX_AGE_HOURS`(默认 24)——活满后下一条消息
+  自动开新会话(按天滚动),防止持续活跃的聊天无限累积;`0` = 不限寿命。
+- **上下文压缩**:多轮记忆由 checkpointer + 五级压缩管线承载(工具压缩→
+  后台 LLM 摘要→硬上限保护),模型看到的上下文永远有界,会话可以无限延续。
+- **messages 明细**:渠道会话默认不落 `messages` 集合(没有消费方,纯占存储);
+  `CHANNEL_PERSIST_MESSAGES=true` 可为审计打开。
+- **手动重置**:发送 `#新话题` / `/new` / `/reset`(精确匹配)立即开新会话,
+  机器人回复确认,指令本身不会发给 agent。
+- **群聊用户感知**:群消息送入 agent 前会加 `[发送者昵称] ` 前缀——全群仍共享
+  一条会话流(可跨用户接话),但 agent 能区分谁在说话。飞书事件不含昵称,
+  前缀自动跳过。重置指令匹配仍用原始文本,不受前缀影响。
+- **旧会话保留**:轮换后的渠道旧会话(session+记忆+工作区)保留
+  `CHANNEL_SESSION_RETENTION_DAYS` 天(默认 7)供排障,超期由每日 04:00
+  定时任务级联清理;Web 会话不受影响。
+- **群聊触发规则**:
+  - 钉钉:平台侧只推送被 @ 的群消息,天然不刷屏。
+  - 飞书:`CHANNEL_LARK_GROUP_MENTION_ONLY=true`(默认)时仅处理以 @ 机器人
+    占位符开头的消息,其余群消息忽略;@ 占位符会从正文清洗掉。
+    注意:平台无法在事件里区分 @ 的是机器人还是人,采用"首个 @ 即视为
+    @ 机器人"的启发式——群里先 @ 某人再说话的消息也会被响应,若困扰可
+    关闭该开关退回"处理全部群消息"。
 
 ---
 

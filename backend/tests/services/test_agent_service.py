@@ -8,9 +8,21 @@ from app.services.agent_service import AgentService
 
 @pytest.fixture(autouse=True)
 def mock_database():
-    """Mock the MongoDB database."""
+    """Mock the MongoDB database.
+
+    update_agent 前置 AgentSnapshotService.take_snapshot（版本化）——快照
+    服务顶层 from-import get_database，mock 不到真连 Mongo（CI 无 27017 挂，
+    本地有库静默通过）。快照语义在 test_agent_snapshot.py 独立覆盖，这里
+    一并 stub 掉。
+    """
+    from app.services.agent_snapshot_service import AgentSnapshotService
+
     mock_db = MagicMock()
-    with patch("app.services.agent_service.get_database", return_value=mock_db):
+    with patch(
+        "app.services.agent_service.get_database", return_value=mock_db,
+    ), patch.object(
+        AgentSnapshotService, "take_snapshot", new=AsyncMock(return_value=True),
+    ):
         yield mock_db
 
 
@@ -58,6 +70,7 @@ class TestUpdateAgent:
         doc = await AgentService.update_agent(
             agent_id="agent_01HTEST",
             name="Updated Name",
+            voice_enabled=True,
         )
 
         assert doc is not None
@@ -66,20 +79,37 @@ class TestUpdateAgent:
         args, _kwargs = mock_col.update_one.call_args
         assert "$inc" not in args[1]
         assert "$set" in args[1]
+        assert args[1]["$set"]["voice_enabled"] is True
 
     @pytest.mark.asyncio
-    async def test_update_published_agent_raises_conflict(self, mock_database):
-        """Published agents are immutable."""
+    async def test_update_published_agent_writes_draft_layer(self, mock_database):
+        """Published agents 不再拒绝编辑——写入草稿层，顶层 name 不变。
+
+        （草稿制改造：旧断言为 update published 抛 AGENT_PUBLISHED_IMMUTABLE，
+        现行为对齐 Dify/n8n——编辑进 draft，publish 合并生效。）
+        """
         mock_col = MagicMock()
-        mock_col.find_one = AsyncMock(return_value=_fake_doc(status="published"))
+        mock_col.find_one = AsyncMock(
+            side_effect=[
+                _fake_doc(status="published"),  # existing agent
+                None,  # no name conflict
+                _fake_doc(status="published"),  # after update
+            ]
+        )
+        mock_col.update_one = AsyncMock()
         mock_database.__getitem__.return_value = mock_col
 
-        with pytest.raises(ConflictError) as exc_info:
-            await AgentService.update_agent(
-                agent_id="agent_01HTEST",
-                name="Should Fail",
-            )
-        assert exc_info.value.code == "AGENT_PUBLISHED_IMMUTABLE"
+        doc = await AgentService.update_agent(
+            agent_id="agent_01HTEST",
+            name="Draft Name",
+        )
+        assert doc is not None
+        args, _kwargs = mock_col.update_one.call_args
+        # 写入 draft 子文档，顶层 name/version 不动
+        assert "draft" in args[1]["$set"]
+        assert args[1]["$set"]["draft"]["name"] == "Draft Name"
+        assert "version" not in args[1]["$set"]
+        assert "name" not in args[1]["$set"]
 
     @pytest.mark.asyncio
     async def test_update_archived_agent(self, mock_database):
@@ -126,6 +156,92 @@ class TestUpdateAgentNameConflict:
                 name="Test Agent",
             )
         assert exc_info.value.code == "AGENT_NAME_CONFLICT"
+
+    @pytest.mark.asyncio
+    async def test_update_custom_tools_encrypts_sensitive(self, mock_database):
+        """custom_tools 的敏感 user_args 字段在保存时被加密。"""
+        mock_col = MagicMock()
+        mock_col.find_one = AsyncMock(side_effect=[_fake_doc(), None, _fake_doc()])
+        mock_col.update_one = AsyncMock()
+        mock_database.__getitem__.return_value = mock_col
+
+        fake_tool_doc = {
+            "_id": "tool_001",
+            "name": "my-api",
+            "user_args_schema": {
+                "properties": {
+                    "token": {"type": "string", "sensitive": True},
+                    "base_url": {"type": "string"},
+                }
+            },
+        }
+        with patch(
+            "app.services.tool_service.ToolService.get_tool",
+            new_callable=AsyncMock,
+            return_value=fake_tool_doc,
+        ):
+            await AgentService.update_agent(
+                agent_id="agent_01HTEST",
+                name="Test Agent",
+                custom_tools=[{"tool_id": "tool_001", "user_args": {"token": "sk-secret", "base_url": "https://x"}}],
+            )
+
+        args, _kwargs = mock_col.update_one.call_args
+        saved = args[1]["$set"]["custom_tools"]
+        assert len(saved) == 1
+        assert saved[0]["user_args"]["token"].startswith("enc:")
+        assert saved[0]["user_args"]["base_url"] == "https://x"
+
+    @pytest.mark.asyncio
+    async def test_update_custom_tools_preserves_encrypted(self, mock_database):
+        """已加密(enc: 前缀)的值不重复加密。"""
+        mock_col = MagicMock()
+        mock_col.find_one = AsyncMock(side_effect=[_fake_doc(), None, _fake_doc()])
+        mock_col.update_one = AsyncMock()
+        mock_database.__getitem__.return_value = mock_col
+
+        fake_tool_doc = {
+            "_id": "tool_001",
+            "user_args_schema": {"properties": {"token": {"type": "string", "sensitive": True}}},
+        }
+        with patch(
+            "app.services.tool_service.ToolService.get_tool",
+            new_callable=AsyncMock,
+            return_value=fake_tool_doc,
+        ):
+            await AgentService.update_agent(
+                agent_id="agent_01HTEST",
+                name="Test Agent",
+                custom_tools=[{"tool_id": "tool_001", "user_args": {"token": "enc:already-encrypted"}}],
+            )
+
+        args, _kwargs = mock_col.update_one.call_args
+        saved = args[1]["$set"]["custom_tools"]
+        assert saved[0]["user_args"]["token"] == "enc:already-encrypted"
+
+    @pytest.mark.asyncio
+    async def test_update_custom_tool_ids_legacy_fallback(self, mock_database):
+        """旧客户端只传 custom_tool_ids 时,转为 user_args={} 的绑定。"""
+        mock_col = MagicMock()
+        mock_col.find_one = AsyncMock(side_effect=[_fake_doc(), None, _fake_doc()])
+        mock_col.update_one = AsyncMock()
+        mock_database.__getitem__.return_value = mock_col
+
+        with patch(
+            "app.services.tool_service.ToolService.get_tools_by_ids",
+            new_callable=AsyncMock,
+            return_value=[],
+        ):
+            await AgentService.update_agent(
+                agent_id="agent_01HTEST",
+                name="Test Agent",
+                custom_tool_ids=["tool_legacy_1", "tool_legacy_2"],
+            )
+
+        args, _kwargs = mock_col.update_one.call_args
+        saved = args[1]["$set"]["custom_tools"]
+        assert [b["tool_id"] for b in saved] == ["tool_legacy_1", "tool_legacy_2"]
+        assert all(b["user_args"] == {} for b in saved)
 
 
 # ── publish_agent ─────────────────────────────────────────────────────────────

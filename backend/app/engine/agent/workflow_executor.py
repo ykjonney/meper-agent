@@ -308,6 +308,27 @@ async def confirm_workflow(
     """
     from langgraph.types import interrupt
 
+    # 双重确认抑制（白名单制）：该工作流在用户已批准的计划中点名 →
+    # 授权已被计划批准覆盖，跳过确认卡直接放行；清单外照常弹卡
+    # （模型自行加戏的派发不被批准覆盖）。
+    from app.engine.agent.builtin_tools import _get_workspace
+
+    ws = _get_workspace()
+    if ws is not None and ws.session_id:
+        try:
+            from app.services.session_service import SessionService
+
+            session_doc = await SessionService.get_session(ws.session_id) or {}
+            authorized = session_doc.get("plan_authorized_workflows") or []
+            if workflow_name in authorized:
+                return (
+                    f"已自动确认执行工作流 '{workflow_name}'（该工作流在用户已批准"
+                    "的计划中点名，授权已被计划批准覆盖）。请继续调用 "
+                    "dispatch_workflow 执行。"
+                )
+        except Exception:  # noqa: BLE001 — 查询失败退回正常确认卡
+            pass
+
     payload = {
         "type": "workflow_confirmation",
         "workflow_name": workflow_name,
@@ -384,6 +405,33 @@ async def dispatch_workflow(
         # for full-conversation token accounting.
         ext_meta = {"source_session_id": source_session_id} if source_session_id else None
 
+        # 外部终端用户身份跨进程透传：工具执行与 chat invoke 在同一
+        # asyncio task 链上，resolve_harness_context 设置的 ContextVar 可读。
+        # 写入任务文档后，Celery worker 里的 agent 节点才能以该用户身份
+        # 兑换 MCP 凭证（ext_user_token=门闸，ext_user_id=兑换键）。
+        # 读不到（studio 内部聊天/异常）不写 → 任务按内部凭证执行。
+        try:
+            # 注意从子模块导入：顶层包只 re-export user_token 三件套
+            from agent_flow_harness.mcp.user_token_context import (
+                get_token_record_id_context,
+                get_user_token_context,
+            )
+
+            ext_user_token = get_user_token_context() or ""
+            ext_user_id = get_token_record_id_context() or ""
+            if ext_user_token and ext_user_id:
+                ext_meta = {
+                    **(ext_meta or {}),
+                    "ext_user_token": ext_user_token,
+                    "ext_user_id": ext_user_id,
+                    # 外部来源标记：即使 token 后续丢失，engine 仍按外部
+                    # 任务处理（fail-closed 拒绝而非静默降级内部凭证）
+                    "ext_origin": "external",
+                }
+        except Exception:
+            # 身份透传是叠加能力，绝不能让任务派发本身失败
+            pass
+
         doc = await TaskService.create_task(
             workflow_id=entry.get("workflow_id") or entry.get("_id", ""),
             input_data=input_data,
@@ -413,6 +461,50 @@ async def dispatch_workflow(
             error=str(exc),
         )
         return _to_json({"error": f"触发工作流失败: {exc}"})
+
+
+# ---------------------------------------------------------------------------
+# Workflow-context abort tool — honest termination (non-interrupting)
+# ---------------------------------------------------------------------------
+
+# 工具名单一事实源：context.py 注入与 node_executor 扫描共用，避免魔法字符串漂移。
+ABORT_TOOL_NAME = "abort_workflow"
+
+
+@tool
+async def abort_workflow(reason: str, needed_info: str = "") -> str:
+    """Honest termination for autonomous workflow execution.
+
+    Call this ONLY when the input is so vague or incomplete that continuing
+    would be meaningless — you cannot make any reasonable assumption and any
+    output would be fabricated. The workflow will terminate with your
+    ``reason`` shown to the user as the failure explanation.
+
+    Do NOT call this when information is merely partial but a reasonable
+    assumption is possible — in that case proceed autonomously and state
+    your assumptions in the final output. Do NOT ask the user questions:
+    you are running unattended and no one will answer.
+
+    Args:
+        reason: Honest explanation of why execution cannot proceed
+            meaningfully (shown to the user as the task failure reason).
+        needed_info: What information would be needed to proceed.
+    """
+    logger.info(
+        "workflow_abort_requested",
+        reason=reason,
+        needed_info=needed_info,
+    )
+    return (
+        "终止请求已登记。请不要再调用任何其他工具，直接输出对 reason 的简短诚实总结"
+        "（含 needed_info 说明需要补充什么信息）作为最终答复。"
+    )
+
+
+# 工作流 agent 节点专属工具（execution_context="workflow" 时注入）。
+# abort_workflow 不调 interrupt()——节点执行器扫描 messages 中的 tool_call
+# 判定 AGENT_INPUT_INSUFFICIENT，工作流诚实失败终止，而非交互式挂起。
+_WORKFLOW_CONTEXT_TOOLS: list[BaseTool] = [abort_workflow]
 
 
 # ---------------------------------------------------------------------------

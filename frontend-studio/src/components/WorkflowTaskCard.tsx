@@ -21,10 +21,11 @@ import {
   tasksApi, taskKeys,
   type TaskDetail, type TaskStatusValue, type CommentValue,
 } from '../services/tasks-api';
-import { TASK_STATUS_STYLES } from '../constants/task-status';
+import { TASK_STATUS_STYLES, toneVar } from '../constants/task-status';
 import { TaskOutputFiles } from './task/TaskOutputFiles';
 import { TaskFlowTimeline } from './task/TaskFlowTimeline';
 import { toast } from './ui/toast';
+import { copyToClipboard } from '../lib/clipboard';
 
 /** 轮询间隔：可经 VITE_TASK_POLL_INTERVAL_MS 配置，默认 15s。 */
 const POLL_MS = Number(import.meta.env.VITE_TASK_POLL_INTERVAL_MS) || 15000;
@@ -80,7 +81,7 @@ function JsonBlock({ value }: { value: unknown }) {
   }
   if (!text || text === '{}' || text === 'null') return null;
   return (
-    <pre className="text-[11px] leading-relaxed whitespace-pre-wrap break-all rounded-lg p-2 bg-[#121214] border border-[#27272a] text-[#a1a1aa] font-mono max-h-56 overflow-y-auto">
+    <pre className="text-[11px] leading-relaxed whitespace-pre-wrap break-all rounded-lg p-2 bg-page border border-line text-ink-dim font-mono max-h-56 overflow-y-auto">
       {text}
     </pre>
   );
@@ -89,7 +90,7 @@ function JsonBlock({ value }: { value: unknown }) {
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div>
-      <div className="text-[10px] font-semibold mb-1 text-[#a1a1aa] opacity-60">{title}</div>
+      <div className="text-[11px] font-semibold mb-1 text-ink-dim opacity-60">{title}</div>
       {children}
     </div>
   );
@@ -155,64 +156,64 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
   };
 
   const copyId = () => {
-    void navigator.clipboard.writeText(created.task_id).then(() => toast.success('已复制 Task ID'));
+    copyToClipboard(created.task_id);
+    toast.success('已复制 Task ID');
   };
 
   const ckpt = task?.checkpoint ?? null;
 
   return (
-    <div className="rounded-xl rounded-tl-none border border-[#27272a] bg-[#18181b] overflow-hidden font-sans">
+    <div className="rounded-xl rounded-tl-none border border-line bg-panel overflow-hidden font-sans">
       {/* Header — click to toggle */}
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="w-full flex items-center gap-2 px-3.5 py-2.5 bg-transparent border-0 text-left cursor-pointer hover:bg-[#1c1c1f] transition-colors"
+        className="w-full flex items-center gap-2 px-3.5 py-2.5 bg-transparent border-0 text-left cursor-pointer hover:bg-panel-hover transition-colors"
       >
         <span
-          className={`w-2.5 h-2.5 rounded-full shrink-0 ${style.pulse ? 'animate-pulse' : ''}`}
-          style={{ backgroundColor: style.color }}
+          className={`w-2 h-2 rounded-full shrink-0 ${style.pulse ? 'animate-breathe' : ''}`}
+          style={{ backgroundColor: toneVar(style.tone) }}
         />
-        <span className="text-xs font-semibold text-[#fafafa] truncate">
+        <span className="text-xs font-semibold text-ink truncate">
           {created.workflow_name || '工作流任务'}
         </span>
-        <span
-          className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
-          style={{ backgroundColor: style.bg, color: style.color }}
-        >
+        <span className={`af-pill af-pill-${
+          style.tone === 'ok' ? 'ok' : style.tone === 'wait' ? 'wait' : style.tone === 'fail' ? 'fail' : 'neutral'
+        } shrink-0`}>
           {style.label}
         </span>
-        <span className="text-[10px] text-[#71717a] font-mono truncate ml-1">{created.task_id}</span>
+        <span className="text-[11px] text-ink-dim font-mono truncate ml-1">{created.task_id}</span>
         <span
           role="button"
           onClick={(e) => {
             e.stopPropagation();
             copyId();
           }}
-          className="ml-auto shrink-0 text-[#71717a] hover:text-[#fafafa] transition-colors cursor-pointer"
+          className="ml-auto shrink-0 text-ink-dim hover:text-ink transition-colors cursor-pointer"
           title="复制 Task ID"
         >
           <Copy className="w-3.5 h-3.5" />
         </span>
-        <ChevronRight className={`w-3.5 h-3.5 text-[#71717a] transition-transform ${expanded ? 'rotate-90' : ''}`} />
+        <ChevronRight className={`w-3.5 h-3.5 text-ink-dim transition-transform ${expanded ? 'rotate-90' : ''}`} />
       </button>
 
       {/* Body */}
       {expanded && (
-        <div className="border-t border-[#27272a] px-3.5 pb-3 pt-2.5 space-y-2.5">
+        <div className="border-t border-line px-3.5 pb-3 pt-2.5 space-y-2.5">
           {detailQ.isLoading && !task ? (
-            <div className="flex items-center gap-1.5 text-[11px] text-[#71717a]">
+            <div className="flex items-center gap-1.5 text-[11px] text-ink-dim">
               <Loader2 className="w-3.5 h-3.5 animate-spin" /> 加载任务详情…
             </div>
           ) : null}
 
           {fetchError ? (
-            <div className="text-[11px] text-amber-300 flex items-center gap-1.5">
+            <div className="text-[11px] text-sig-wait flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
               <span className="flex-1">无法加载任务详情{fetchError.message ? `：${fetchError.message}` : ''}</span>
               <button
                 type="button"
                 onClick={() => detailQ.refetch()}
-                className="text-amber-300/80 hover:text-amber-200 underline"
+                className="text-sig-wait/80 hover:text-sig-wait underline"
               >
                 重试
               </button>
@@ -222,16 +223,16 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
           {/* 人工节点上下文（waiting_human 时置顶） */}
           {ckpt && status === 'waiting_human' ? (
             <div className="rounded-lg border border-[#8B5CF6]/30 bg-[#8B5CF6]/10 p-2.5 space-y-1">
-              <div className="text-[11px] font-semibold text-[#c4b5fd]">
+              <div className="text-[11px] font-semibold text-ink">
                 {ckpt.human_context?.title || '需要人工确认'}
               </div>
               {ckpt.human_context?.description ? (
-                <div className="text-[11px] text-[#ddd6fe] whitespace-pre-wrap">{ckpt.human_context.description}</div>
+                <div className="text-[11px] text-ink-soft whitespace-pre-wrap">{ckpt.human_context.description}</div>
               ) : null}
               {ckpt.human_context?.options?.length ? (
                 <div className="flex flex-wrap gap-1.5 pt-1">
                   {ckpt.human_context.options.map((o) => (
-                    <span key={o} className="px-1.5 py-0.5 rounded bg-[#121214] border border-[#27272a] text-[10px] text-[#a1a1aa]">
+                    <span key={o} className="px-1.5 py-0.5 rounded bg-page border border-line text-[11px] text-ink-dim">
                       {o}
                     </span>
                   ))}
@@ -245,7 +246,7 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
               <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2 text-[11px] text-red-300 space-y-0.5">
                 {task.error.error_code ? <div className="font-mono">[{task.error.error_code}]</div> : null}
                 <div className="whitespace-pre-wrap">{task.error.error_message}</div>
-                {task.error.node_id ? <div className="text-[10px] opacity-70">节点：{task.error.node_id}</div> : null}
+                {task.error.node_id ? <div className="text-[11px] opacity-70">节点：{task.error.node_id}</div> : null}
               </div>
             </Section>
           ) : null}
@@ -264,7 +265,7 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
 
           {task ? (
             <div>
-              <div className="text-[10px] font-semibold mb-1 text-[#a1a1aa] opacity-60">执行轨迹</div>
+              <div className="text-[11px] font-semibold mb-1 text-ink-dim opacity-60">执行轨迹</div>
               {/* 复用任务详情抽屉的流程时间线：fetch workflow 建节点名映射、
                   按 node_id 分组渲染（节点名+类型图标+状态+耗时）、agent 节点
                   支持「查看执行详情」、首尾带任务里程碑。 */}
@@ -272,7 +273,9 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
             </div>
           ) : null}
 
-          {status === 'completed' || status === 'running' ? <TaskOutputFiles taskId={created.task_id} /> : null}
+          {/* 产物文件不按任务状态过滤：节点已产出并注册的文件（如 agent 成功、
+              后续 human 超时导致 task failed 的场景）同样应可见；无文件时组件自渲染 null */}
+          <TaskOutputFiles taskId={created.task_id} />
 
           {/* 操作区（按状态） */}
           <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -296,7 +299,7 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
               <button
                 type="button"
                 onClick={() => detailQ.refetch()}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[#71717a] hover:text-[#fafafa] hover:bg-[#27272a] transition-colors cursor-pointer"
+                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-ink-dim hover:text-ink hover:bg-raise transition-colors cursor-pointer"
                 title="刷新"
               >
                 <RefreshCw className="w-3 h-3" /> 刷新
@@ -306,13 +309,13 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
 
           {/* 驳回/取消的 comment 输入 */}
           {pendingAction ? (
-            <div className="rounded-lg border border-[#27272a] bg-[#121214] p-2 space-y-1.5">
+            <div className="rounded-lg border border-line bg-page p-2 space-y-1.5">
               <textarea
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
                 placeholder={pendingAction === 'reject' ? '驳回理由（可选）' : '取消原因（可选）'}
                 rows={2}
-                className="w-full bg-[#09090b] border border-[#27272a] rounded p-1.5 text-[11px] text-[#fafafa] resize-none outline-none focus:border-indigo-500/50"
+                className="w-full bg-well border border-line rounded p-1.5 text-[11px] text-ink resize-none outline-none focus:border-brand/50"
               />
               <div className="flex gap-1.5 justify-end">
                 <button
@@ -321,7 +324,7 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
                     setPendingAction(null);
                     setComment('');
                   }}
-                  className="px-2 py-1 rounded text-[11px] text-[#a1a1aa] hover:bg-[#27272a] cursor-pointer"
+                  className="px-2 py-1 rounded text-[11px] text-ink-dim hover:bg-raise cursor-pointer"
                 >
                   取消
                 </button>
@@ -329,7 +332,7 @@ export function WorkflowTaskCard({ created }: { created: TaskCreated }) {
                   type="button"
                   onClick={submitPending}
                   disabled={interveneMut.isPending}
-                  className="px-2 py-1 rounded text-[11px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 hover:bg-indigo-500/30 disabled:opacity-50 cursor-pointer"
+                  className="px-2 py-1 rounded text-[11px] bg-brand-soft text-brand border border-brand/40 hover:bg-brand-soft disabled:opacity-50 cursor-pointer"
                 >
                   确认{pendingAction === 'reject' ? '驳回' : '取消'}
                 </button>
@@ -357,10 +360,10 @@ function ActBtn({
 }) {
   const cls =
     tone === 'ok'
-      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+      ? 'border-sig-ok/40 bg-sig-ok-soft text-sig-ok hover:bg-sig-ok-soft'
       : tone === 'warn'
-        ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-        : 'border-[#3f3f46] bg-[#27272a]/40 text-[#d4d4d8] hover:bg-[#27272a]';
+        ? 'border-sig-wait/40 bg-sig-wait-soft text-sig-wait hover:bg-sig-wait-soft'
+        : 'border-line-strong bg-line/40 text-ink-soft hover:bg-raise';
   return (
     <button
       type="button"

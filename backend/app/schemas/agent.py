@@ -1,26 +1,31 @@
 """Agent-related Pydantic schemas for API request/response."""
 from __future__ import annotations
 
-import re
-
 from pydantic import BaseModel, Field, field_validator
 
-from app.models.agent import AgentStatus, RecommendedItem
-from app.utils.sanitize import sanitize_dict, sanitize_text
+from app.models.agent import AgentStatus, RecommendedGroup, RecommendedItem
+from app.utils.sanitize import sanitize_text
 
-# 单个 prompt_slot value 的最大字符数（兼顾详细提示词与防滥用，
-# 约 2.5K–5K tokens，足够绝大多数场景）。
-PROMPT_SLOT_MAX_LENGTH = 10_000
-# prompt_slots 允许的 key 数量上限（对应 5 个预定义卡槽 + 容错余量）。
-PROMPT_SLOT_MAX_KEYS = 20
-# 卡槽 key 命名白名单（与 SLOT_SCHEMA 的 name 风格一致）。
-_PROMPT_SLOT_KEY_PATTERN = r"^[a-zA-Z0-9_]+$"
+
+class CustomToolBinding(BaseModel):
+    """绑定到 Agent 的自定义工具(openapi/code),携带 user_args。
+
+    与单纯的 ``custom_tool_ids`` 不同,这里携带 ``user_args`` —— 即
+    Agent 绑定时填入的参数(含敏感凭证如 token)。敏感字段在后端加密
+    存储(前缀 ``enc:``),运行时由 ``decrypt_user_args`` 解密。
+    """
+
+    tool_id: str = Field(..., description="自定义工具 ID")
+    user_args: dict = Field(
+        default_factory=dict,
+        description="绑定时填入的参数(sensitive 字段加密存储)",
+    )
 
 
 class AgentCreate(BaseModel):
     """Schema for creating a new Agent.
 
-    Only essential fields at creation time. Configure prompt slots,
+    Only essential fields at creation time. Configure system prompt,
     tools, workflows, and model via the update endpoint afterwards.
     """
 
@@ -37,8 +42,9 @@ class AgentCreate(BaseModel):
         description="Agent 简要描述",
         examples=["负责客户问答的智能助手"],
     )
+    avatar: str = Field(default="", description="头像 URL 路径；空=默认 logo")
 
-    @field_validator("name", "description", mode="after")
+    @field_validator("name", "description", "avatar", mode="after")
     @classmethod
     def _sanitize_text_fields(cls, v: str) -> str:
         """后端纵深防御：清洗存储型 XSS 载荷（保留普通文本与 LLM 所需的
@@ -46,30 +52,6 @@ class AgentCreate(BaseModel):
         return sanitize_text(v)
 
 
-def _validate_prompt_slots(value: dict[str, str]) -> dict[str, str]:
-    """Validate then sanitize prompt_slots.
-
-    - 限制 key 数量、key 命名（``^[a-zA-Z0-9_]+$``）。
-    - 限制每个 value 的最大长度（:data:`PROMPT_SLOT_MAX_LENGTH`）。
-    - 清洗每个 value 的 XSS 载荷。
-    """
-    if not isinstance(value, dict):
-        return value  # type: ignore[return-value]
-    if len(value) > PROMPT_SLOT_MAX_KEYS:
-        raise ValueError(
-            f"prompt_slots 最多 {PROMPT_SLOT_MAX_KEYS} 个卡槽（当前 {len(value)} 个）"
-        )
-    for key, val in value.items():
-        if not re.match(_PROMPT_SLOT_KEY_PATTERN, str(key)):
-            raise ValueError(
-                f"prompt_slots 的 key 只允许字母/数字/下划线（非法 key: {key!r}）"
-            )
-        if isinstance(val, str) and len(val) > PROMPT_SLOT_MAX_LENGTH:
-            raise ValueError(
-                f"prompt_slots[{key!r}] 超过最大长度 "
-                f"{PROMPT_SLOT_MAX_LENGTH}（当前 {len(val)}）"
-            )
-    return sanitize_dict(value)
 
 
 class AgentUpdate(BaseModel):
@@ -90,6 +72,14 @@ class AgentUpdate(BaseModel):
         max_length=500,
         description="Agent 简要描述",
     )
+    avatar: str = Field(
+        default="",
+        description="头像 URL 路径；空串=清除回默认 logo",
+    )
+    can_spawn_agents: bool = Field(
+        default=False,
+        description="允许该 agent 创建新 agent（能力门控；创建物为草稿态且不再拥有此能力）",
+    )
     welcome_message: str = Field(
         default="",
         max_length=2000,
@@ -97,16 +87,18 @@ class AgentUpdate(BaseModel):
     )
     recommended_items: list[RecommendedItem] = Field(
         default_factory=list,
-        max_length=10,
-        description="首屏推荐问题/操作快捷项（≤10 条）",
+        max_length=200,
+        description="首屏推荐问题/操作快捷项（≤200 条）",
     )
-    prompt_slots: dict[str, str] = Field(
-        default_factory=dict,
-        description=(
-            "提示词卡槽内容。key 只允许字母/数字/下划线，"
-            f"每个 value 最长 {PROMPT_SLOT_MAX_LENGTH} 字符，"
-            f"最多 {PROMPT_SLOT_MAX_KEYS} 个卡槽。"
-        ),
+    recommended_groups: list[RecommendedGroup] = Field(
+        default_factory=list,
+        max_length=20,
+        description="首屏推荐项分类分组（≤20 组，每组 ≤50 条，与独立项共存）",
+    )
+    system_prompt: str = Field(
+        default="",
+        max_length=50000,
+        description="完整系统提示词（整段自由文本，支持 Jinja2 {{var}} 变量）",
     )
     # --- Categorized tool fields ---
     skill_ids: list[str] = Field(
@@ -127,15 +119,28 @@ class AgentUpdate(BaseModel):
     )
     custom_tool_ids: list[str] = Field(
         default_factory=list,
-        description="绑定的自定义工具 ID（openapi/code/prebuilt）",
+        description="绑定的自定义工具 ID（openapi/code）。向后兼容字段,"
+        "优先使用 custom_tools(可携带 user_args)。",
+    )
+    custom_tools: list[CustomToolBinding] = Field(
+        default_factory=list,
+        description="绑定的自定义工具(含 user_args/凭证)。优先于 custom_tool_ids。",
     )
     knowledge_base_ids: list[str] = Field(
         default_factory=list,
         description="绑定的知识库 ID",
     )
+    subagent_ids: list[str] = Field(
+        default_factory=list,
+        description="可委派子 Agent 池（chat 会话中可用 delegate_to_subagent 委派；仅 published 生效）",
+    )
     default_model: str = Field(
         default="",
         description="绑定的 Model ID（model_xxx ULID 或纯模型名）",
+    )
+    voice_enabled: bool = Field(
+        default=False,
+        description="是否允许通过实时语音入口与该 Agent 对话",
     )
     max_retry: int = Field(
         default=3,
@@ -149,7 +154,7 @@ class AgentUpdate(BaseModel):
         description="会话 Token 上限（累计，0 = 使用全局默认）",
     )
 
-    @field_validator("name", "description", "welcome_message", mode="after")
+    @field_validator("name", "description", "welcome_message", "avatar", "system_prompt", mode="after")
     @classmethod
     def _sanitize_text_fields(cls, v: str) -> str:
         """后端纵深防御：清洗存储型 XSS 载荷。"""
@@ -164,11 +169,16 @@ class AgentUpdate(BaseModel):
             item.prompt = sanitize_text(item.prompt)
         return v
 
-    @field_validator("prompt_slots", mode="after")
+    @field_validator("recommended_groups", mode="after")
     @classmethod
-    def _validate_prompt_slots(cls, v: dict[str, str]) -> dict[str, str]:
-        """校验 key 命名/数量与每值长度，并清洗 XSS 载荷。"""
-        return _validate_prompt_slots(v)
+    def _sanitize_recommended_groups(cls, v: list[RecommendedGroup]) -> list[RecommendedGroup]:
+        """逐组清洗分组 title 及组内条目 label / prompt 的 XSS 载荷。"""
+        for group in v:
+            group.title = sanitize_text(group.title)
+            for item in group.items:
+                item.label = sanitize_text(item.label)
+                item.prompt = sanitize_text(item.prompt)
+        return v
 
 
 class AgentResponse(BaseModel):
@@ -177,19 +187,34 @@ class AgentResponse(BaseModel):
     id: str
     name: str
     description: str
+    avatar: str = Field(default="")
+    can_spawn_agents: bool = Field(default=False, description="允许该 agent 创建新 agent")
+    spawned_by_agent_id: str = Field(default="", description="父 agent id（自繁殖审计）")
+    version: int = Field(default=1, description="配置版本号（每次 update +1）")
     welcome_message: str = Field(default="")
     recommended_items: list[RecommendedItem] = Field(default_factory=list)
-    prompt_slots: dict[str, str] = Field(default_factory=dict)
+    recommended_groups: list[RecommendedGroup] = Field(default_factory=list)
+    system_prompt: str = ""
     skill_ids: list[str]
     mcp_connection_ids: list[str]
     builtin_config: list[str]
     workflow_ids: list[str]
+    subagent_ids: list[str] = Field(default_factory=list, description="可委派子 Agent 池")
     custom_tool_ids: list[str] = Field(default_factory=list)
+    custom_tools: list[CustomToolBinding] = Field(
+        default_factory=list,
+        description="绑定的自定义工具(含 user_args,敏感字段为 enc: 加密形态)",
+    )
     knowledge_base_ids: list[str]
-    default_model: str = Field(default="", description="Model reference ID")
+    default_model: str = Field(default="", description="Model Reference ID")
+    voice_enabled: bool = Field(default=False, description="Realtime voice capability switch")
     max_retry: int = Field(default=3, description="Max LLM call retries")
     max_tokens: int = Field(default=0, description="Session token budget (0 = global default)")
     status: AgentStatus
+    draft: dict | None = Field(
+        default=None,
+        description="草稿层（仅 published agent）：未发布的修改，publish 时合并生效",
+    )
     created_at: str
     updated_at: str
 

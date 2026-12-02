@@ -1,5 +1,4 @@
 import {
-  ApiError,
   apiRequest,
   applyApiKeyHeaders,
   ensureAccessToken,
@@ -11,6 +10,7 @@ import { useAuthStore } from '../store/auth'
 import type {
   AgentRecord,
   AgentSummary,
+  BackgroundTask,
   ChatSession,
   FileUploadResult,
   MessageRecord,
@@ -25,9 +25,12 @@ function toLocalAgent(item: AgentRecord): AgentSummary {
     description: item.description ?? '',
     avatar: item.avatar,
     status: item.status,
+    defaultModel: item.default_model ?? '',
     accessSource: 'company_owned',
     welcomeMessage: item.welcome_message ?? '',
     recommendedItems: item.recommended_items,
+    recommendedGroups: item.recommended_groups,
+    voiceEnabled: item.voice_enabled === true,
   }
 }
 
@@ -42,6 +45,30 @@ function visitorQuery(): string {
 function withVisitor(path: string): string {
   const q = visitorQuery()
   return q ? `${path}${path.includes('?') ? '&' : '?'}${q}` : path
+}
+
+/**
+ * 停止该 Agent 上进行中的流式生成（mid-stream abort）。
+ *
+ * JWT 模式调用内部 stop 端点：服务端 task.cancel() 立即打断 LLM token 流/
+ * 工具执行，半截回复不落库，可直接开始新对话。不传 request_id——后端取
+ * 该用户在该 Agent 上的最新活跃运行。
+ *
+ * apikey 模式暂无对应的 ext stop 端点，no-op（本地 abort 已由调用方完成，
+ * 服务端会跑完并落库）。
+ *
+ * 任何失败（409 运行已结束 / 网络错误）都静默吞掉——不能打断本地停止流程。
+ */
+export async function stopAgentStream(agentId: string): Promise<void> {
+  if (AUTH_MODE === 'apikey') return
+  try {
+    await apiRequest(`/v1/agents/${encodeURIComponent(agentId)}/stop`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+  } catch {
+    // fire-and-forget：本地 abort 才是用户可感知的主路径
+  }
 }
 
 export async function listAvailableAgents(): Promise<AgentSummary[]> {
@@ -60,7 +87,10 @@ export async function listSessions(agentId: string): Promise<ChatSession[]> {
   return page.items.map(normalizeSession)
 }
 
-export async function createSession(agentId: string): Promise<ChatSession> {
+export async function createSession(
+  agentId: string,
+  options?: { localDir?: string },
+): Promise<ChatSession> {
   if (AUTH_MODE === 'apikey') {
     const session = await apiRequest<ChatSession & { _id?: string }>(
       withVisitor(`/v1/ext/agents/${encodeURIComponent(agentId)}/sessions`),
@@ -70,13 +100,32 @@ export async function createSession(agentId: string): Promise<ChatSession> {
   }
   const session = await apiRequest<ChatSession & { _id?: string }>('/v1/sessions', {
     method: 'POST',
-    body: JSON.stringify({ agent_id: agentId, title: '' }),
+    body: JSON.stringify({
+      agent_id: agentId,
+      title: '',
+      ...(options?.localDir ? { local_dir: options.localDir } : {}),
+    }),
   })
   return normalizeSession(session)
 }
 
 function normalizeSession(session: ChatSession & { _id?: string }): ChatSession {
   return { ...session, id: session.id || session._id || '' }
+}
+
+/** 本地接入是否启用（LOCAL_WORKSPACE_ROOT 已配置；apikey 访客恒为否）。 */
+export async function getLocalWorkspaceEnabled(): Promise<{ enabled: boolean }> {
+  if (AUTH_MODE === 'apikey') return { enabled: false }
+  return apiRequest<{ enabled: boolean }>('/v1/sessions/local-workspace/enabled')
+}
+
+/** 会话工作区的后台任务列表（进行中/已完成未读，供角标轮询）。 */
+export async function listBackgroundTasks(sessionId: string): Promise<BackgroundTask[]> {
+  if (AUTH_MODE === 'apikey') return []
+  const page = await apiRequest<{ items: BackgroundTask[] }>(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/bg-tasks`,
+  )
+  return page.items
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
@@ -140,18 +189,24 @@ export async function getSessionFile(
   const path =
     AUTH_MODE === 'apikey'
       ? withVisitor(
-          `/v1/ext/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileName)}`,
+          `/v1/ext/sessions/${encodeURIComponent(sessionId)}/files/${fileName
+            .split('/')
+            .map(encodeURIComponent)
+            .join('/')}`,
         )
-      : `/v1/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileName)}`
+      : `/v1/sessions/${encodeURIComponent(sessionId)}/files/${fileName
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}`
   return apiRequest<Blob>(path)
 }
 
 export async function getUploadedFile(fileId: string): Promise<Blob> {
-  if (AUTH_MODE === 'apikey') {
-    // ext API 首期未暴露按 file_id 下载；无状态模式下历史「上传」附件不回显。
-    throw new ApiError('无状态模式下不支持按文件 ID 下载历史附件', 404)
-  }
-  return apiRequest<Blob>(`/v1/files/${encodeURIComponent(fileId)}/download`)
+  const path =
+    AUTH_MODE === 'apikey'
+      ? withVisitor(`/v1/ext/files/${encodeURIComponent(fileId)}/download`)
+      : `/v1/files/${encodeURIComponent(fileId)}/download`
+  return apiRequest<Blob>(path)
 }
 
 export async function downloadUploadedFile(
@@ -259,7 +314,13 @@ export async function* streamMessage(
   fileIds: string[],
   filePaths: string[],
   signal: AbortSignal,
+  displayText?: string,
+  /** 思考档位（off/low/medium/high）；提供时优先于 enable_thinking 布尔。 */
+  thinkingLevel?: string,
 ): AsyncGenerator<StreamEvent> {
+  const thinkingPayload = thinkingLevel
+    ? { thinking_level: thinkingLevel }
+    : { enable_thinking: true }
   if (AUTH_MODE === 'apikey') {
     const response = await openStream(
       `/v1/ext/agents/${encodeURIComponent(agentId)}/invoke/stream`,
@@ -267,7 +328,8 @@ export async function* streamMessage(
         message: content,
         session_id: sessionId,
         visitor_id: getVisitorId(),
-        enable_thinking: true,
+        ...thinkingPayload,
+        ...(displayText ? { display_text: displayText } : {}),
         ...(fileIds.length ? { file_ids: fileIds } : {}),
         ...(filePaths.length ? { file_paths: filePaths } : {}),
       },
@@ -281,7 +343,8 @@ export async function* streamMessage(
     {
       input: content,
       session_id: sessionId,
-      enable_thinking: true,
+      ...thinkingPayload,
+      ...(displayText ? { display_text: displayText } : {}),
       ...(fileIds.length ? { file_ids: fileIds } : {}),
       ...(filePaths.length ? { file_paths: filePaths } : {}),
     },
@@ -311,4 +374,45 @@ export async function* streamConfirmation(
     signal,
   )
   yield* parseSse(response)
+}
+
+/**
+ * 关闭待答的澄清卡片而不作答——用户不想回答（问题不对 / 想直接重新输入
+ * 或传文件）时使用。后端持久化忽略标记（合成 tool_result，刷新后不复活）；
+ * 之后发送的消息走普通 invoke/stream 新一轮（挂起的 interrupt 被新输入
+ * 自然丢弃）。返回 dismissed：false 表示当前没有待答卡片（幂等）。
+ */
+export async function dismissInterrupt(
+  agentId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const path =
+    AUTH_MODE === 'apikey'
+      ? withVisitor(`/v1/ext/agents/${encodeURIComponent(agentId)}/invoke/dismiss`)
+      : `/v1/agents/${encodeURIComponent(agentId)}/interrupt/dismiss`
+  const { dismissed } = await apiRequest<{ dismissed: boolean }>(path, {
+    method: 'POST',
+    body: JSON.stringify({ session_id: sessionId }),
+  })
+  return dismissed === true
+}
+
+/* ── 消息级反馈（§8.2 v2）：赞回复 → 本轮 load 的技能派生加分 ── */
+
+export interface SessionFeedbackItem {
+  request_id: string
+  /** 0=未投 */
+  value: 0 | 1 | -1
+  skills: { skill_id: string; name: string; kind: 'official' | 'user' }[]
+}
+
+export function sessionFeedback(sessionId: string): Promise<SessionFeedbackItem[]> {
+  return apiRequest<SessionFeedbackItem[]>(`/v1/user-skills/sessions/${encodeURIComponent(sessionId)}/feedback`)
+}
+
+export function voteMessage(sessionId: string, requestId: string, value: 1 | -1): Promise<{ ok: boolean }> {
+  return apiRequest<{ ok: boolean }>('/v1/user-skills/messages/vote', {
+    method: 'POST',
+    body: JSON.stringify({ session_id: sessionId, request_id: requestId, value }),
+  })
 }

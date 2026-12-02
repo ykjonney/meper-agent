@@ -97,16 +97,21 @@ const timeStr = (hour: number, minute: number) =>
   `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
 
 const timeInputCls =
-  'h-8 px-2.5 rounded-md border border-[#27272a] bg-[#121214] text-[#fafafa] text-xs ' +
-  'focus:outline-none focus:border-[#1E5EFF] focus:ring-1 focus:ring-[#1E5EFF]/30 [color-scheme:dark]'
+  'h-8 px-2.5 rounded-md border border-line bg-page text-ink text-xs ' +
+  'focus:outline-none focus:border-brand focus:ring-1 focus:ring-[#1E5EFF]/30 [color-scheme:dark]'
 
 export default function TriggerSchedulePicker({ value, onChange, disabled = false }: Props) {
   const [state, setState] = useState<InternalState>(() => parseCron(value))
 
-  // 自定义模式下，外部 value 变化时同步
+  // 外部 value 变化时重新解析同步（全模式）。
+  // 旧实现仅 custom 模式同步：编辑弹窗打开回填 trigger 真实 cron 时，
+  // 预设模式（每小时/每天/每周/每月）不响应，显示的是上一次会话残留的
+  // 状态，用户在错位界面上保存会存进与所见不符的 cron。
+  // 自洽性：用户操作 → onChange(buildCron(next)) → value 变化 →
+  // buildCron(state) === value → 不会误重置。
   useEffect(() => {
-    if (state.frequency === 'custom' && value !== state.customCron) {
-      setState((prev) => ({ ...prev, customCron: value }))
+    if (value !== buildCron(state)) {
+      setState(parseCron(value))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value])
@@ -124,7 +129,7 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
 
   const renderTimePicker = () => (
     <div className="flex items-center gap-2 text-xs">
-      <span className="text-slate-400">时间：</span>
+      <span className="text-ink-dim">时间：</span>
       <input
         type="time"
         value={timeStr(state.hour, state.minute)}
@@ -152,8 +157,8 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
               onClick={() => updateState({ frequency: f.value })}
               className={`h-7 px-3 rounded-md text-xs font-medium transition-colors border cursor-pointer
                 ${active
-                  ? 'bg-[#1E5EFF] border-[#1E5EFF] text-white'
-                  : 'bg-[#18181b] border-[#27272a] text-slate-300 hover:border-[#1E5EFF] hover:text-[#1E5EFF]'}
+                  ? 'bg-brand border-brand text-white'
+                  : 'bg-panel border-line text-ink-soft hover:border-brand hover:text-link'}
                 ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
             >
               {f.label}
@@ -166,7 +171,7 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
       <div className="flex flex-wrap items-center gap-3">
         {state.frequency === 'hourly' && (
           <div className="flex items-center gap-2 text-xs">
-            <span className="text-slate-400">分钟：</span>
+            <span className="text-ink-dim">分钟：</span>
             <Select
               value={String(state.minute)}
               onChange={(v) => updateState({ minute: Number(v) ?? 0 })}
@@ -182,7 +187,7 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
         {state.frequency === 'weekly' && (
           <>
             <div className="flex items-center gap-1.5">
-              <span className="text-xs text-slate-400">星期：</span>
+              <span className="text-xs text-ink-dim">星期：</span>
               {WEEKDAY_LABELS.map((label, idx) => {
                 const dayNum = idx + 1
                 const selected = state.days.includes(dayNum)
@@ -199,8 +204,8 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
                     }}
                     className={`w-7 h-7 rounded text-xs border transition-colors cursor-pointer
                       ${selected
-                        ? 'bg-[#1E5EFF] text-white border-[#1E5EFF]'
-                        : 'bg-[#18181b] text-slate-300 border-[#27272a] hover:border-[#1E5EFF]'}
+                        ? 'bg-brand text-white border-brand'
+                        : 'bg-panel text-ink-soft border-line hover:border-brand'}
                       ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
                   >
                     {label}
@@ -215,7 +220,7 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
         {state.frequency === 'monthly' && (
           <>
             <div className="flex items-center gap-2 text-xs">
-              <span className="text-slate-400">日期：</span>
+              <span className="text-ink-dim">日期：</span>
               <Select
                 value={String(state.dayOfMonth)}
                 onChange={(v) => updateState({ dayOfMonth: Number(v) ?? 1 })}
@@ -230,7 +235,7 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
 
         {state.frequency === 'custom' && (
           <div className="flex items-center gap-2 text-xs w-full">
-            <span className="text-slate-400">Cron 表达式：</span>
+            <span className="text-ink-dim">Cron 表达式：</span>
             <Input
               value={state.customCron}
               onChange={(e) => updateState({ customCron: e.target.value })}
@@ -243,7 +248,7 @@ export default function TriggerSchedulePicker({ value, onChange, disabled = fals
       </div>
 
       {state.frequency !== 'custom' && (
-        <div className="text-[10px] text-[#94A3B8] font-mono">Cron: {buildCron(state)}</div>
+        <div className="text-[11px] text-[#94A3B8] font-mono">Cron: {buildCron(state)}</div>
       )}
     </div>
   )

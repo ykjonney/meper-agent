@@ -67,9 +67,9 @@ export const toast = {
 
 /** 每种类型的图标 + 图标色 */
 const TYPE_STYLE: Record<ToastType, { icon: typeof CheckCircle2; color: string }> = {
-  success: { icon: CheckCircle2, color: 'text-emerald-400' },
-  error: { icon: XCircle, color: 'text-rose-400' },
-  warning: { icon: AlertTriangle, color: 'text-amber-400' },
+  success: { icon: CheckCircle2, color: 'text-sig-ok' },
+  error: { icon: XCircle, color: 'text-sig-fail' },
+  warning: { icon: AlertTriangle, color: 'text-sig-wait' },
   info: { icon: Info, color: 'text-indigo-400' },
 }
 
@@ -105,19 +105,19 @@ export function Toaster() {
   const themeClass = useThemeClass()
 
   return (
-    <div className={`fixed top-4 right-4 z-[100] flex flex-col gap-2 pointer-events-none ${themeClass}`}>
+    <div className={`fixed top-4 right-4 z-[100] flex flex-col gap-2 max-h-[calc(100dvh-2rem)] overflow-y-auto pointer-events-none ${themeClass}`}>
       {toasts.map((t) => {
         const { icon: Icon, color } = TYPE_STYLE[t.type]
         return (
           <div
             key={t.id}
-            className="pointer-events-auto flex items-start gap-2.5 min-w-[260px] max-w-sm px-3.5 py-3 rounded-lg border border-[#27272a] bg-[#18181b] shadow-2xl animate-fade-in"
+            className="pointer-events-auto flex items-start gap-2.5 min-w-[260px] max-w-sm px-3.5 py-3 rounded-lg border border-line bg-panel shadow-2xl animate-fade-in"
           >
             <Icon className={`w-4 h-4 shrink-0 mt-0.5 ${color}`} />
-            <p className="flex-1 text-xs text-[#fafafa] leading-relaxed break-words">{t.message}</p>
+            <p className="flex-1 text-xs text-ink leading-relaxed break-words">{t.message}</p>
             <button
               onClick={() => dismiss(t.id)}
-              className="shrink-0 text-[#71717a] hover:text-[#fafafa] cursor-pointer transition-colors"
+              className="shrink-0 text-ink-dim hover:text-ink cursor-pointer transition-colors"
             >
               <X className="w-3.5 h-3.5" />
             </button>

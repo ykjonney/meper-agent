@@ -13,6 +13,10 @@ export interface AuthUser {
   username: string
   role: string
   permissions: string[]
+  /** 权限键 → 中文名（/auth/me 由后端 permission_labels 组装下发） */
+  permission_labels?: Record<string, string>
+  /** 超级管理员标记（初始管理员）——映射到 store 侧 AuthUser.isSuperAdmin。 */
+  is_super_admin?: boolean
 }
 
 export interface TokenResponse {
@@ -73,8 +77,11 @@ export const PERMISSION_GROUPS: Record<string, string[]> = {
   '用户管理': ['user:read', 'user:write'],
   'Agent 管理': ['agent:read', 'agent:write', 'agent:invoke'],
   '工作流': ['workflow:read', 'workflow:write'],
+  '定时任务': ['trigger:read', 'trigger:write', 'trigger:manage'],
   '工具': ['tool:read', 'tool:write'],
+  '应用': ['application:read', 'application:write'],
   'MCP': ['mcp:read', 'mcp:write'],
+  '消息渠道': ['channel:read', 'channel:write'],
   'Skill': ['skill:read', 'skill:write'],
   '任务': ['task:read', 'task:write', 'task:invoke'],
   '知识库': ['knowledge:read', 'knowledge:write'],
@@ -82,5 +89,3 @@ export const PERMISSION_GROUPS: Record<string, string[]> = {
   '系统': ['apikey:manage', 'settings:manage', 'model:read', 'model:write'],
 }
 
-/** Flat list of all permission keys */
-export const ALL_PERMISSIONS: string[] = Object.values(PERMISSION_GROUPS).flat()

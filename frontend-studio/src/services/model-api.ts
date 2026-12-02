@@ -4,7 +4,7 @@
  * Uses the shared apiClient instance (auto auth header + 401 refresh).
  * Response fields are snake_case per backend contract.
  */
-import { apiClient, type NormalizedApiError } from '../lib/api-client'
+import { apiClient } from '../lib/api-client'
 
 /* ─── Types (snake_case, matches backend schemas) ─── */
 
@@ -18,6 +18,8 @@ export interface ModelDefaultParams {
   temperature?: number
   max_tokens?: number
   context_window?: number
+  /** Anthropic 思考预算（仅 claude 系思考模式生效，缺省 5000） */
+  thinking_budget?: number
 }
 
 export interface Model {
@@ -25,7 +27,8 @@ export interface Model {
   model_id: string
   name: string
   base_url: string
-  api_key: string // Masked (e.g. 'sk-****abcd')
+  /** 加密落库；更新时省略 = 保持原密钥 */
+  api_key?: string // Masked (e.g. 'sk-****abcd')
   compatibility_type: CompatibilityType
   auth_type: AuthType
   auth_header_format?: string
@@ -45,7 +48,8 @@ export interface ModelCreateInput {
   model_id: string
   name: string
   base_url: string
-  api_key: string // Plaintext input
+  /** Plaintext；更新时省略 = 保持原密钥 */
+  api_key?: string
   compatibility_type?: CompatibilityType
   auth_type?: AuthType
   auth_header_format?: string
@@ -154,17 +158,4 @@ export const modelKeys = {
   list: (params: ModelListParams) => [...modelKeys.lists(), params] as const,
   details: () => [...modelKeys.all, 'detail'] as const,
   detail: (id: string) => [...modelKeys.details(), id] as const,
-}
-
-/* ─── Error helpers ─── */
-
-export function isModelError(
-  err: unknown,
-): err is NormalizedApiError {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'message' in err &&
-    typeof (err as { message: unknown }).message === 'string'
-  )
 }

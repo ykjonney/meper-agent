@@ -5,16 +5,14 @@
  * Backend contract reference: backend/app/schemas/*.py
  * Studio view model: src/types.ts
  *
- * NOTE (gap): backend Tools have no store metadata (rating / category /
- * isAdded / isPaid / includedSkills / datasets). Those fields stay
- * client-side (local state in SkillsStore) and are documented as gaps in
+ * NOTE (gap): backend Tools have no store metadata (rating / isAdded /
+ * isPaid / includedSkills / datasets). Those fields stay client-side
+ * (local state in SkillsStore) and are documented as gaps in
  * features/active-feat-studio-core-crud/spec.md.
  */
 import type { Agent as BackendAgent } from './agent-api'
-import type { Tool } from './tools-api'
-import type { McpConnection } from './mcp-api'
 import type { User as BackendUser } from './user-api'
-import type { Agent, Skill, User } from '../types'
+import type { Agent, User } from '../types'
 
 /* ──────────────────────── Agent ──────────────────────── */
 
@@ -60,32 +58,43 @@ export function toStudioAgent(a: BackendAgent): Agent {
   const skillsFromBuiltin = (a.builtin_config ?? []).map((b) => `builtin:${b}`)
   const skillsFromWorkflows = (a.workflow_ids ?? []).map((id) => `workflow:${id}`)
   const skillsFromKb = (a.knowledge_base_ids ?? []).map((id) => `kb:${id}`)
+  const skillsFromSubagents = (a.subagent_ids ?? []).map((id) => `subagent:${id}`)
   return {
     id: a.id,
     name: a.name,
-    avatar: DEFAULT_AGENT_AVATAR,
+    avatar: a.avatar ?? '',
     description: a.description ?? '',
     welcomeMessage: a.welcome_message ?? '',
     recommendedItems: (a.recommended_items ?? []).map((it) => ({
       label: it.label ?? '',
       prompt: it.prompt ?? '',
     })),
-    model: a.default_model || 'gemini-3.5-flash',
+    recommendedGroups: (a.recommended_groups ?? []).map((g) => ({
+      title: g.title ?? '',
+      items: (g.items ?? []).map((it) => ({
+        label: it.label ?? '',
+        prompt: it.prompt ?? '',
+      })),
+    })),
+    // 不造假 fallback：未配置就是空串，由 UI 显示「未配置」并在会话发送前拦截
+    model: a.default_model ?? '',
+    voiceEnabled: a.voice_enabled ?? false,
+    canSpawnAgents: a.can_spawn_agents ?? false,
     temperature: DEFAULT_AGENT_TEMPERATURE,
-    // role/task map to backend prompt_slots.role/.task (both required by slot_renderer).
-    // systemPrompt kept as a legacy fallback (prompt_slots.system) for old agents.
-    rolePrompt: a.prompt_slots?.role ?? '',
-    taskPrompt: a.prompt_slots?.task ?? '',
-    constraintsPrompt: a.prompt_slots?.constraints ?? '',
-    contextPrompt: a.prompt_slots?.context ?? '',
-    outputFormatPrompt: a.prompt_slots?.output_format ?? '',
-    systemPrompt: a.prompt_slots?.system ?? a.prompt_slots?.system_prompt ?? '',
+    // 系统提示词整段直通（后端 system_prompt；旧五槽已迁移合并）
+    systemPrompt: a.system_prompt ?? '',
     status: agentStatusToDisplay(a.status),
     iconColor: DEFAULT_AGENT_ICON_COLOR,
-    skills: [...skillsFromSkillIds, ...skillsFromMcp, ...skillsFromBuiltin, ...skillsFromWorkflows, ...skillsFromKb],
+    skills: [...skillsFromSkillIds, ...skillsFromMcp, ...skillsFromBuiltin, ...skillsFromWorkflows, ...skillsFromKb, ...skillsFromSubagents],
+    customTools: (a.custom_tools ?? []).map((b) => ({
+      tool_id: b.tool_id,
+      user_args: b.user_args ?? {},
+    })),
     lastActive: a.updated_at ? new Date(a.updated_at).toLocaleString() : '—',
     maxRetry: a.max_retry ?? 3,
     maxTokens: a.max_tokens ?? 0,
+    version: a.version ?? 1,
+    hasDraft: a.draft != null,
   }
 }
 
@@ -95,13 +104,19 @@ export function fromStudioAgent(a: Agent): {
   description?: string
   welcome_message?: string
   recommended_items?: { label: string; prompt: string }[]
-  prompt_slots?: Record<string, string>
+  recommended_groups?: { title: string; items: { label: string; prompt: string }[] }[]
+  system_prompt?: string
   default_model?: string
+  voice_enabled?: boolean
+  can_spawn_agents?: boolean
   skill_ids?: string[]
   mcp_connection_ids?: string[]
   builtin_config?: string[]
   workflow_ids?: string[]
   knowledge_base_ids?: string[]
+  subagent_ids?: string[]
+  custom_tools?: { tool_id: string; user_args: Record<string, unknown> }[]
+  avatar?: string
   max_retry?: number
   max_tokens?: number
 } {
@@ -111,108 +126,47 @@ export function fromStudioAgent(a: Agent): {
   const builtin_config: string[] = []
   const workflow_ids: string[] = []
   const knowledge_base_ids: string[] = []
+  const subagent_ids: string[] = []
   for (const s of a.skills ?? []) {
     if (s.startsWith('mcp:')) mcp_connection_ids.push(s.slice(4))
     else if (s.startsWith('builtin:')) builtin_config.push(s.slice(8))
     else if (s.startsWith('workflow:')) workflow_ids.push(s.slice(9))
     else if (s.startsWith('kb:')) knowledge_base_ids.push(s.slice(3))
+    else if (s.startsWith('subagent:')) subagent_ids.push(s.slice('subagent:'.length))
     else skill_ids.push(s)
   }
   return {
     name: a.name,
     description: a.description,
+    avatar: a.avatar,
     welcome_message: a.welcomeMessage ?? '',
     recommended_items: (a.recommendedItems ?? []).map((it) => ({
       label: it.label,
       prompt: it.prompt ?? '',
     })),
-    // Backend slot_renderer requires role + task; system is kept for legacy compat.
-    prompt_slots: {
-      role: a.rolePrompt ?? '',
-      task: a.taskPrompt ?? '',
-      ...(a.constraintsPrompt ? { constraints: a.constraintsPrompt } : {}),
-      ...(a.contextPrompt ? { context: a.contextPrompt } : {}),
-      ...(a.outputFormatPrompt ? { output_format: a.outputFormatPrompt } : {}),
-      ...(a.systemPrompt ? { system: a.systemPrompt } : {}),
-    },
+    recommended_groups: (a.recommendedGroups ?? []).map((g) => ({
+      title: g.title,
+      items: (g.items ?? []).map((it) => ({
+        label: it.label,
+        prompt: it.prompt ?? '',
+      })),
+    })),
+    system_prompt: a.systemPrompt ?? '',
     default_model: a.model,
+    voice_enabled: a.voiceEnabled ?? false,
+    can_spawn_agents: a.canSpawnAgents ?? false,
     skill_ids,
     mcp_connection_ids,
     builtin_config,
     ...(workflow_ids.length ? { workflow_ids } : {}),
     ...(knowledge_base_ids.length ? { knowledge_base_ids } : {}),
+    ...(subagent_ids.length ? { subagent_ids } : {}),
+    custom_tools: (a.customTools ?? []).map((b) => ({
+      tool_id: b.tool_id,
+      user_args: b.user_args ?? {},
+    })),
     max_retry: a.maxRetry ?? 3,
     max_tokens: a.maxTokens ?? 0,
-  }
-}
-
-/* ──────────────────────── Skill (Tool) ──────────────────────── */
-
-const SKILL_CATEGORY_FALLBACK: Skill['category'] = 'others'
-
-/**
- * Backend Tool (source=markdown/mcp/builtin) → studio Skill view model.
- * Store-only metadata (rating/category/isAdded/isPaid/includedSkills/
- * datasets) is seeded with neutral defaults and managed client-side — see
- * spec gap note.
- */
-export function toStudioSkill(t: Tool): Skill {
-  return {
-    id: t.id,
-    name: t.name,
-    description: t.description ?? t.instructions ?? '',
-    // backend has no category; bucket by source, fallback to 'others'
-    category: sourceToCategory(t.source),
-    tags: t.tags?.length ? t.tags : sourceToTags(t.source),
-    author: t.source === 'mcp' ? `mcp:${t.mcp_connection_id ?? ''}` : (t.source ?? 'system'),
-    icon: t.source === 'mcp' ? '🔌' : t.source === 'builtin' ? '⚙️' : '📘',
-    iconColor: t.source === 'mcp'
-      ? 'from-amber-600 to-indigo-600'
-      : 'from-indigo-600 to-purple-600',
-    rating: 0,
-    usersCount: 0,
-    isAdded: true, // a persisted Tool is by definition "added"
-  }
-}
-
-function sourceToCategory(source: string): Skill['category'] {
-  switch (source) {
-    case 'mcp':
-      return 'tech'
-    case 'builtin':
-      return 'common'
-    case 'markdown':
-      return 'tech'
-    default:
-      return SKILL_CATEGORY_FALLBACK
-  }
-}
-
-function sourceToTags(source: string): string[] {
-  switch (source) {
-    case 'mcp':
-      return ['MCP 拓展', '开发工具']
-    case 'builtin':
-      return ['内置工具']
-    default:
-      return ['技能包']
-  }
-}
-
-/** Map an MCP connection to a studio Skill entry (for the MCP registry list). */
-export function mcpConnectionToSkill(c: McpConnection): Skill {
-  return {
-    id: c.id,
-    name: c.name,
-    description: c.description ?? c.status_message ?? '',
-    category: 'tech',
-    tags: ['MCP 拓展', '开发工具'],
-    author: c.url,
-    icon: '🔌',
-    iconColor: 'from-amber-600 to-indigo-600',
-    rating: 0,
-    usersCount: c.tool_count ?? 0,
-    isAdded: c.status === 'connected',
   }
 }
 
@@ -255,42 +209,6 @@ export function permissionsToCoarse(
   }
 }
 
-/**
- * Coarse 5-bucket booleans → expanded backend permission keys.
- * Expanding a bucket turns ON every fine key inside it; turning a bucket
- * OFF removes every fine key inside it (so toggling is idempotent).
- */
-export function coarseToPermissions(
-  coarse: User['permissions'],
-  existing: string[] = [],
-): string[] {
-  const result = new Set(existing.filter(Boolean))
-  for (const bucket of Object.keys(COARSE_PERM_BUCKETS) as CoarsePermKey[]) {
-    const on = coarse[bucket]
-    for (const key of COARSE_PERM_BUCKETS[bucket]) {
-      if (on) result.add(key)
-      else result.delete(key)
-    }
-  }
-  return [...result]
-}
-
-/**
- * Default coarse permissions for a role key. Used only for the advisory
- * permission-bucket notice in UserManagement (real perms live on the role,
- * not the user). System roles map to a fixed bucket set keyed by backend
- * name; custom roles default to all-off.
- */
-export function defaultCoarseForRole(role: string): User['permissions'] {
-  return {
-    'agent:write': role === 'admin' || role === 'developer',
-    'workflow:write': role === 'admin' || role === 'developer',
-    'skill:write': role === 'admin' || role === 'developer' || role === 'operator',
-    'apikey:manage': role === 'admin',
-    'user:manage': role === 'admin',
-  }
-}
-
 /** Backend User → studio User view model. */
 export function toStudioUser(u: BackendUser): User {
   return {
@@ -299,6 +217,7 @@ export function toStudioUser(u: BackendUser): User {
     avatar: ['👨‍💻', '👩‍💻', '👩‍💼', '🧑‍🔬', '🧙‍♂️'][Math.floor(Math.random() * 5)],
     email: u.email,
     role: u.role,
+    isSuperAdmin: Boolean(u.is_super_admin),
     permissions: permissionsToCoarse(u.permissions),
     status: u.status === 'active' ? 'active' : 'suspended',
   }
@@ -310,4 +229,3 @@ export function toStudioUser(u: BackendUser): User {
  * 1:1 onto the 6 backend statuses directly (see constants/task-status.ts and
  * components/TaskBoard.tsx), so these helpers are no longer referenced and have
  * been removed. */
-

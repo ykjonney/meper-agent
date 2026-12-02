@@ -7,39 +7,42 @@ export interface Agent {
   welcomeMessage?: string;
   /** 终端用户首屏推荐问题/操作 — 后端 recommended_items */
   recommendedItems?: { label: string; prompt: string }[];
+  /** 终端用户首屏推荐项分类分组（与独立项共存）— 后端 recommended_groups */
+  recommendedGroups?: { title: string; items: { label: string; prompt: string }[] }[];
   model: string;
+  /** Agent-level capability switch; global voice credentials are checked separately. */
+  voiceEnabled: boolean;
+  /** 允许该 agent 创建新 agent（能力门控，默认关；创建物为草稿态且不再拥有此能力） */
+  canSpawnAgents: boolean;
   temperature: number;
+  /** 系统提示词（整段自由文本 — 后端 system_prompt 直通） */
   systemPrompt: string;
-  /** 角色定义 — 后端 prompt_slots.role（必填） */
-  rolePrompt: string;
-  /** 任务描述 — 后端 prompt_slots.task（必填） */
-  taskPrompt: string;
-  /** 约束规则 — prompt_slots.constraints（可选） */
-  constraintsPrompt: string;
-  /** 上下文信息 — prompt_slots.context（可选） */
-  contextPrompt: string;
-  /** 输出格式 — prompt_slots.output_format（可选） */
-  outputFormatPrompt: string;
   status: 'idle' | 'thinking' | 'online' | 'offline';
   statusText?: string;
   iconColor: string;
   skills: string[];
+  /** 自定义工具绑定（组织库已开启工具；凭证为工具级统一配置） */
+  customTools?: { tool_id: string; user_args: Record<string, unknown> }[];
   lastActive: string;
   /** Max retry count for execution (backend: 0-10, default 3). */
   maxRetry?: number;
   /** Session token budget (backend max_tokens; 0 = use global default). */
   maxTokens?: number;
+  /** 线上配置版本号（草稿制：published 编辑写草稿层，publish 合并时 +1） */
+  version?: number;
+  /** 存在未发布草稿（published agent；AgentPicker 据此派生「· 草稿」影子条目） */
+  hasDraft?: boolean;
+  /** 本条目是草稿预览入口（影子条目）——聊天以此条目发起时以草稿层执行 */
+  draftPreview?: boolean;
 }
 
 export interface Skill {
   id: string;
   name: string;
   description: string;
-  category: 'all' | 'media' | 'finance' | 'legal' | 'tech' | 'edu' | 'health' | 'life' | 'common' | 'others';
   tags: string[];
+  avatar: string;
   author: string;
-  icon: string;
-  iconColor: string;
   rating: number;
   usersCount: number;
   isAdded: boolean;
@@ -86,6 +89,8 @@ export interface User {
   /** 后端角色 name（key，如 admin / content_editor）。直存以兼容自定义角色，
    *  显示名由 UserManagement 从动态 roles 列表解析。 */
   role: string;
+  /** 超级管理员（初始管理员）。普通管理员不可对管理员执行管理写操作。 */
+  isSuperAdmin: boolean;
   permissions: {
     'agent:write': boolean;
     'workflow:write': boolean;
@@ -119,6 +124,9 @@ export interface TokenUsage {
   output_tokens?: number;
   llm_calls?: number;
   tool_calls?: number;
+  /** 累计执行时长（秒）：LLM 与工具阶段（后端 usage 落库字段，历史消息可用） */
+  llm_duration?: number;
+  tool_duration?: number;
 }
 
 /** Timeline entry types for agent messages (mirrors frontend chat-panel). */
@@ -136,10 +144,21 @@ export interface TimelineEntry {
   /** tool 类型专用 */
   toolName?: string;
   args?: Record<string, unknown>;
+  /** LLM-assigned call id linking tool_call ↔ tool_result. Used to pair
+   *  parallel same-name calls precisely (instead of by tool_name). */
+  toolCallId?: string;
   result?: string;
   toolStatus?: ToolStatus;
+  /** 前端计时：工具开始执行 / 结束（流式路径记录，历史数据无此字段） */
+  startedAt?: number;
+  endedAt?: number;
   /** 折叠态（thinking / tool 详情） */
   expanded?: boolean;
+  /** 用户手动切换过折叠——thinking 流式结束后的自动收起据此让位于用户选择 */
+  userToggled?: boolean;
+  /** 后端权威标记（text 专用）：on_chat_model_end 判定无 tool_calls → 该文本
+   *  即最终回答。挂起→恢复轮 finished 无跃迁，权威收起以此为锚点。 */
+  final?: boolean;
 }
 
 export interface Message {
@@ -151,6 +170,8 @@ export interface Message {
   content: string;
   timestamp: string;
   status?: string;
+  /** 本轮执行请求 id——消息级反馈（§8.2）的轮次键 */
+  requestId?: string;
   attachment?: {
     name: string;
     type: 'markdown' | 'video' | 'image' | 'code';

@@ -1,7 +1,7 @@
 """KnowledgeBase business logic — CRUD + Markdown file management.
 
 Tree-style KB: each KB is a directory of ``.md`` files on disk
-(:mod:`app.engine.tool.kb_fs`); MongoDB stores only metadata. Agents
+(:mod:`app.engine.kb.tree.fs`); MongoDB stores only metadata. Agents
 bind KBs via ``Agent.knowledge_base_ids``.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ from loguru import logger
 from app.core.config import settings
 from app.core.errors import ConflictError, NotFoundError, ValidationError
 from app.db.mongodb import get_database
-from app.engine.tool import kb_fs
+from app.engine.kb.tree import fs as kb_fs
 from app.models.base import generate_id, utc_now
 from app.services.tool_service import ToolService
 
@@ -33,14 +33,32 @@ class KnowledgeBaseService:
 
     @staticmethod
     async def create_kb(
-        name: str, description: str, owner_user_id: str = ""
+        name: str,
+        description: str,
+        owner_user_id: str = "",
+        type: str = "tree",
+        builder_model_id: str = "",
     ) -> dict:
-        """Create a KB record + its on-disk directory."""
+        """Create a KB record.
+
+        - tree (= wiki, llmwiki-style): initializes the sources/ + wiki/
+          skeleton; agents get the maintenance toolset.
+        - vector: records the configured embedding model name; no FS directory.
+        """
         now = utc_now().isoformat()
+        kb_type = type if type in ("tree", "vector") else "tree"
         doc = {
             "_id": generate_id("kb"),
             "name": name,
             "description": description,
+            "type": kb_type,
+            "embedding_model_id": (
+                settings.KB_EMBEDDING_MODEL if kb_type == "vector" else ""
+            ),
+            "builder_model_id": builder_model_id if kb_type == "tree" else "",
+            "last_build_status": "",
+            "last_build_at": "",
+            "last_build_error": "",
             "owner_user_id": owner_user_id,
             "status": "active",
             "file_count": 0,
@@ -49,8 +67,11 @@ class KnowledgeBaseService:
             "updated_at": now,
         }
         await KnowledgeBaseService._collection().insert_one(doc)
-        kb_fs.ensure_kb_dir(doc["_id"])
-        logger.info("kb_created", kb_id=doc["_id"], name=name)
+        if kb_type == "tree":
+            kb_fs.init_wiki_skeleton(doc["_id"])
+        logger.info(
+            "kb_created", kb_id=doc["_id"], name=name, type=kb_type
+        )
         return doc
 
     @staticmethod
@@ -85,6 +106,7 @@ class KnowledgeBaseService:
         kb_id: str,
         name: str | None = None,
         description: str | None = None,
+        builder_model_id: str | None = None,
     ) -> dict | None:
         col = KnowledgeBaseService._collection()
         if await col.find_one({"_id": kb_id}) is None:
@@ -94,6 +116,8 @@ class KnowledgeBaseService:
             set_fields["name"] = name
         if description is not None:
             set_fields["description"] = description
+        if builder_model_id is not None:
+            set_fields["builder_model_id"] = builder_model_id
         await col.update_one({"_id": kb_id}, {"$set": set_fields})
         return await KnowledgeBaseService.get_kb(kb_id)
 
@@ -125,8 +149,25 @@ class KnowledgeBaseService:
 
         result = await col.delete_one({"_id": kb_id})
         if result.deleted_count > 0:
-            kb_fs.delete_kb_dir(kb_id)
-            logger.info("kb_deleted", kb_id=kb_id)
+            kb_type = existing.get("type", "tree")
+            if kb_type == "vector":
+                # Vector KB: purge Qdrant points + document metadata records.
+                from app.engine.kb.vector import store as kb_vector_store
+                from app.services.knowledge_document_service import (
+                    KnowledgeDocumentService,
+                )
+
+                try:
+                    await kb_vector_store.delete_by_kb(kb_id)
+                except Exception as exc:  # Qdrant unreachable — still delete the KB
+                    logger.warning("kb_qdrant_purge_failed", kb_id=kb_id, error=str(exc))
+                await KnowledgeDocumentService.delete_by_kb(kb_id)
+            else:
+                kb_fs.delete_kb_dir(kb_id)
+                from app.services import kb_wiki_registry
+
+                await kb_wiki_registry.delete_by_kb(kb_id)
+            logger.info("kb_deleted", kb_id=kb_id, type=kb_type)
             return True
         return False
 
@@ -136,10 +177,45 @@ class KnowledgeBaseService:
 
     @staticmethod
     async def get_kb_files(kb_id: str) -> list[dict] | None:
-        if await KnowledgeBaseService._collection().find_one({"_id": kb_id}) is None:
+        """Tree KB = wiki：文件树只含 wiki 页面（sources 走 get_wiki_files）。"""
+        kb_doc = await KnowledgeBaseService._collection().find_one(
+            {"_id": kb_id}, {"type": 1}
+        )
+        if kb_doc is None:
             return None
-        files = kb_fs.list_kb_files(kb_id)
-        return ToolService._build_file_tree(files)
+        kb_fs.ensure_wiki_layout(kb_id)
+        return ToolService._build_file_tree(kb_fs.list_wiki_pages(kb_id))
+
+    @staticmethod
+    async def get_wiki_files(kb_id: str) -> dict | None:
+        """Wiki file view: page tree + source list with parse status."""
+        from app.services import kb_wiki_registry
+
+        kb_doc = await KnowledgeBaseService._collection().find_one(
+            {"_id": kb_id}, {"type": 1}
+        )
+        if kb_doc is None:
+            return None
+        kb_fs.ensure_wiki_layout(kb_id)
+        wiki_tree = ToolService._build_file_tree(kb_fs.list_wiki_pages(kb_id))
+        registry = {
+            r["relative_path"]: r for r in await kb_wiki_registry.list_by_kb(kb_id)
+        }
+        sources: list[dict] = []
+        for f in kb_fs.list_wiki_sources(kb_id):
+            reg = registry.get(f["path"])
+            sources.append(
+                {
+                    "path": f["path"],
+                    "name": f["path"].rsplit("/", 1)[-1],
+                    "size": f["size"],
+                    "file_type": (f["path"].rsplit(".", 1)[-1] or "").lower(),
+                    "status": (reg or {}).get("status", "ready"),
+                    "error": (reg or {}).get("error", ""),
+                    "has_registry": reg is not None,
+                }
+            )
+        return {"wiki": wiki_tree, "sources": sources}
 
     @staticmethod
     async def get_kb_file_content(kb_id: str, rel_path: str) -> dict | None:
@@ -179,28 +255,67 @@ class KnowledgeBaseService:
     @staticmethod
     async def delete_kb_file(kb_id: str, rel_path: str) -> bool:
         col = KnowledgeBaseService._collection()
-        if await col.find_one({"_id": kb_id}) is None:
+        kb_doc = await col.find_one({"_id": kb_id}, {"type": 1})
+        if kb_doc is None:
             return False
         ok = kb_fs.delete_kb_file(kb_id, rel_path)
         if ok:
+            if rel_path.startswith("sources/"):
+                # 源文件删除：同步清登记 + 提取文本。
+                from app.services import kb_wiki_registry
+
+                await kb_wiki_registry.remove_source(kb_id, rel_path)
+                extracted = kb_fs.extracted_path_for(kb_id, rel_path)
+                if extracted != rel_path:
+                    kb_fs.delete_kb_file(kb_id, extracted)
             await col.update_one({"_id": kb_id}, {"$set": {"updated_at": utc_now().isoformat()}})
             await KnowledgeBaseService.recompute_stats(kb_id)
         return ok
 
     @staticmethod
     async def upload_files(
-        kb_id: str, files: list[tuple[str, bytes]]
+        kb_id: str,
+        files: list[tuple[str, bytes]],
+        uploaded_by: str = "",
+        chunk_strategy: str = "recursive",
     ) -> dict:
-        """Write a batch of ``(rel_path, raw_bytes)`` .md files into the KB.
+        """Upload a batch of files into a KB.
 
-        Returns ``{"created": [rel_path...], "errors": [{filename, error}...]}``.
+        Behavior depends on KB type:
+        - tree: writes ``.md`` files to the on-disk directory (legacy logic).
+        - vector: stores the original file via FileRef, creates a
+          KnowledgeDocument (pending), and dispatches a Celery indexing task.
+
+        ``chunk_strategy`` ("recursive" | "structure") is recorded on each
+        vector document and consulted by the indexer (ignored for tree KBs).
+
+        Returns ``{"created": [...], "errors": [...], "document_ids": [...]}``.
+        For tree KB, ``document_ids`` is empty and ``created`` holds rel paths;
+        for vector KB, ``created`` holds filenames and ``document_ids`` the
+        created KnowledgeDocument ids.
         """
         col = KnowledgeBaseService._collection()
-        if await col.find_one({"_id": kb_id}) is None:
+        kb_doc = await col.find_one({"_id": kb_id})
+        if kb_doc is None:
             raise NotFoundError(
                 code="KB_NOT_FOUND", message=f"知识库 {kb_id} 不存在"
             )
 
+        kb_type = kb_doc.get("type", "tree")
+        if kb_type == "vector":
+            return await KnowledgeBaseService._upload_vector(
+                kb_id, kb_doc, files, uploaded_by, chunk_strategy=chunk_strategy
+            )
+        # tree = wiki：上传一律进 sources/（只读源），wiki 页由 AI/编辑器维护
+        kb_fs.ensure_wiki_layout(kb_id)
+        return await KnowledgeBaseService._upload_wiki_sources(
+            kb_id, kb_doc, files, uploaded_by
+        )
+
+    @staticmethod
+    async def _upload_tree(kb_id: str, files: list[tuple[str, bytes]]) -> dict:
+        """Tree KB upload — write ``.md`` files to the FS (legacy logic)."""
+        col = KnowledgeBaseService._collection()
         created: list[str] = []
         errors: list[dict] = []
         max_file = settings.KB_MAX_FILE_SIZE
@@ -243,7 +358,174 @@ class KnowledgeBaseService:
             created_count=len(created),
             error_count=len(errors),
         )
-        return {"created": created, "errors": errors}
+        return {"created": created, "errors": errors, "document_ids": []}
+
+    @staticmethod
+    async def _upload_vector(
+        kb_id: str,
+        kb_doc: dict,
+        files: list[tuple[str, bytes]],
+        uploaded_by: str,
+        *,
+        chunk_strategy: str = "recursive",
+    ) -> dict:
+        """Vector KB upload — store original + create pending doc + dispatch index task."""
+        from app.models.file_library import FileConsumerKind
+        from app.services.file_service import FileService
+        from app.services.file_storage import LocalFileStorage
+        from app.services.knowledge_document_service import (
+            KnowledgeDocumentService,
+        )
+
+        owner = kb_doc.get("owner_user_id") or uploaded_by or "system"
+        file_service = FileService(storage=LocalFileStorage())
+
+        allowed = {t.strip().lstrip(".").lower()
+                   for t in settings.KB_VECTOR_ALLOWED_TYPES.split(",")}
+        max_file = settings.KB_VECTOR_MAX_FILE_SIZE
+
+        created: list[str] = []
+        errors: list[dict] = []
+        document_ids: list[str] = []
+
+        for rel_path, raw in files:
+            filename = rel_path.replace("\\", "/").split("/")[-1] or rel_path
+            if not filename:
+                continue
+            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+            if ext not in allowed:
+                errors.append(
+                    {"filename": filename, "error": f"不支持的文件类型 .{ext}（支持 pdf/docx/pptx/xlsx/csv/md/txt/html）"}
+                )
+                continue
+            if len(raw) > max_file:
+                errors.append(
+                    {"filename": filename, "error": f"文件过大（>{max_file} bytes）"}
+                )
+                continue
+            try:
+                # Store original file (FileRef, sha256-deduped).
+                mime = _guess_mime(ext)
+                fref = await file_service.create(
+                    data=raw,
+                    filename=filename,
+                    mime_type=mime,
+                    owner_user_id=owner,
+                    origin_kind=FileConsumerKind.KNOWLEDGE_BASE,
+                    origin_id=kb_id,
+                )
+                await file_service.add_usage(
+                    fref.id, FileConsumerKind.KNOWLEDGE_BASE, kb_id
+                )
+                # Create pending document record.
+                doc = await KnowledgeDocumentService.create(
+                    knowledge_base_id=kb_id,
+                    file_ref_id=fref.id,
+                    name=filename,
+                    file_type=ext,
+                    file_size=len(raw),
+                    uploaded_by=uploaded_by,
+                    chunk_strategy=chunk_strategy,
+                )
+                document_ids.append(doc.id)
+                created.append(filename)
+                # Dispatch async indexing (Celery).
+                _dispatch_index_task(doc.id)
+            except Exception as exc:
+                logger.exception("kb_vector_upload_failed", filename=filename)
+                errors.append({"filename": filename, "error": f"上传失败: {exc}"})
+
+        await KnowledgeBaseService.recompute_vector_stats(kb_id)
+        logger.info(
+            "kb_vector_uploaded",
+            kb_id=kb_id,
+            accepted=len(created),
+            error_count=len(errors),
+        )
+        return {"created": created, "errors": errors, "document_ids": document_ids}
+
+    @staticmethod
+    async def _upload_wiki_sources(
+        kb_id: str,
+        kb_doc: dict,
+        files: list[tuple[str, bytes]],
+        uploaded_by: str,
+    ) -> dict:
+        """Tree(wiki) upload — originals into ``sources/`` + extraction dispatch.
+
+        Type whitelist/size limit mirror the vector KB (pdf/docx/pptx/xlsx/
+        csv/md/txt/html, 50MB). ``.md`` sources register as ready (read
+        as-is); everything else dispatches the Celery extraction task that
+        writes ``sources/.extracted/{name}.md``.
+        """
+        import hashlib
+
+        from app.services import kb_wiki_registry
+
+        allowed = {
+            t.strip().lstrip(".").lower()
+            for t in settings.KB_VECTOR_ALLOWED_TYPES.split(",")
+        }
+        max_file = settings.KB_VECTOR_MAX_FILE_SIZE
+
+        created: list[str] = []
+        errors: list[dict] = []
+        for rel_path, raw in files:
+            rel_path = rel_path.replace("\\", "/").lstrip("/")
+            # Wiki 模式统一收纳到 sources/ 根（丢弃上传路径结构，避免与
+            # wiki/ 混写；重名文件按内容覆盖语义处理）。
+            filename = rel_path.rsplit("/", 1)[-1] or rel_path
+            if not filename:
+                continue
+            if ".." in filename or filename.startswith("."):
+                errors.append({"filename": filename, "error": "非法文件名"})
+                continue
+            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+            if ext not in allowed:
+                errors.append(
+                    {
+                        "filename": filename,
+                        "error": f"不支持的文件类型 .{ext}（支持 pdf/docx/pptx/xlsx/csv/md/txt/html）",
+                    }
+                )
+                continue
+            if len(raw) > max_file:
+                errors.append(
+                    {"filename": filename, "error": f"文件过大（>{max_file} bytes）"}
+                )
+                continue
+            target = f"sources/{filename}"
+            try:
+                full = kb_fs.get_kb_base_path(kb_id) / target
+                full.parent.mkdir(parents=True, exist_ok=True)
+                full.write_bytes(raw)
+                content_hash = hashlib.sha256(raw).hexdigest()
+                reg = await kb_wiki_registry.register_source(
+                    kb_id=kb_id,
+                    rel_path=target,
+                    file_type=ext,
+                    file_size=len(raw),
+                    content_hash=content_hash,
+                    uploaded_by=uploaded_by,
+                )
+                created.append(filename)
+                if reg.get("status") == "pending":
+                    kb_wiki_registry.dispatch_extract_task(reg["_id"])
+            except Exception as exc:
+                logger.exception("kb_wiki_upload_failed", filename=filename)
+                errors.append({"filename": filename, "error": f"上传失败: {exc}"})
+
+        await KnowledgeBaseService.recompute_stats(kb_id)
+        await KnowledgeBaseService._collection().update_one(
+            {"_id": kb_id}, {"$set": {"updated_at": utc_now().isoformat()}}
+        )
+        logger.info(
+            "kb_wiki_sources_uploaded",
+            kb_id=kb_id,
+            accepted=len(created),
+            error_count=len(errors),
+        )
+        return {"created": created, "errors": errors, "document_ids": []}
 
     @staticmethod
     async def recompute_stats(kb_id: str) -> dict:
@@ -253,3 +535,63 @@ class KnowledgeBaseService:
             {"$set": {"file_count": file_count, "total_size": total_size}},
         )
         return {"file_count": file_count, "total_size": total_size}
+
+    @staticmethod
+    async def recompute_vector_stats(kb_id: str) -> None:
+        """Refresh file_count/total_size for a vector KB from the
+        ``knowledge_documents`` collection (vector docs live there, not on
+        disk like tree KBs). Called after upload/delete to keep the list
+        view's "X 文件 / Y MB" badge accurate.
+        """
+        from app.services.knowledge_document_service import (
+            KnowledgeDocumentService,
+        )
+
+        count, size = await KnowledgeDocumentService.compute_kb_stats(kb_id)
+        await KnowledgeBaseService._collection().update_one(
+            {"_id": kb_id},
+            {
+                "$set": {
+                    "file_count": count,
+                    "total_size": size,
+                    "updated_at": utc_now().isoformat(),
+                }
+            },
+        )
+
+
+# ── module-level helpers ────────────────────────────────────────────────
+
+_MIME_MAP = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "csv": "text/csv",
+    "md": "text/markdown",
+    "markdown": "text/markdown",
+    "txt": "text/plain",
+    "html": "text/html",
+    "htm": "text/html",
+}
+
+
+def _guess_mime(ext: str) -> str:
+    """Map a file extension to a MIME type (best-effort)."""
+    return _MIME_MAP.get(ext.lower(), "application/octet-stream")
+
+
+def _dispatch_index_task(doc_id: str) -> None:
+    """Dispatch the Celery indexing task for a document.
+
+    Imported lazily so the service module doesn't hard-depend on the worker
+    at import time (and tests can monkeypatch this). If Celery isn't running
+    the task is still enqueued (picked up when a worker is available).
+    """
+    try:
+        from app.workers.tasks.kb_indexing import index_kb_document
+
+        index_kb_document.delay(doc_id)
+    except Exception as exc:  # Celery broker down — surface loudly.
+        logger.error("kb_index_dispatch_failed", doc_id=doc_id, error=str(exc))
+        raise RuntimeError(f"无法派发索引任务，请检查 Celery 是否运行: {exc}") from exc

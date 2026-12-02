@@ -53,17 +53,63 @@ async def test_write_log_inserts_with_correct_source() -> None:
         assert inserted_internal["agent_id"] == "agent_1"
         assert inserted_internal["total_tokens"] == 100
 
-        # api_key
+        # api_key — v4 形态回归：user_id 是纯 platform user_ id（与内部用户
+        # 同形态），api_key_id 显式存在时必须判为 api_key 渠道。
+        await ExecutionLogService.write_log(
+            user_id="user_01KTNVBYQSKQQNW1BAXC436ZJ4", api_key_id="apikey_1",
+        )
+        inserted_v4 = mock_col.insert_one.call_args_list[1].args[0]
+        assert inserted_v4["source"] == CHANNEL_API_KEY
+        assert inserted_v4["api_key_id"] == "apikey_1"
+
+        # api_key — 旧形态（带冒号）
         await ExecutionLogService.write_log(user_id="user_01:1", api_key_id="apikey_1")
-        inserted_ext = mock_col.insert_one.call_args_list[1].args[0]
+        inserted_ext = mock_col.insert_one.call_args_list[2].args[0]
         assert inserted_ext["source"] == CHANNEL_API_KEY
-        assert inserted_ext["api_key_id"] == "apikey_1"
 
         # im
         await ExecutionLogService.write_log(user_id="channel:ch_1:oc_1")
-        inserted_im = mock_col.insert_one.call_args_list[2].args[0]
+        inserted_im = mock_col.insert_one.call_args_list[3].args[0]
         assert inserted_im["source"] == CHANNEL_IM
         assert inserted_im["channel_id"] == "ch_1"
+
+
+# ---------------------------------------------------------------------------
+# backfill_source_channel — one-time migration (marker-guarded)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_backfill_fixes_misclassified_and_is_idempotent() -> None:
+    """First run fixes api_key_id-bearing records + writes marker; second run no-ops."""
+    logs_col = MagicMock()
+    logs_col.update_many = AsyncMock(
+        return_value=MagicMock(modified_count=23)
+    )
+    markers_col = MagicMock()
+    # First call: no marker; second call: marker present.
+    markers_col.find_one = AsyncMock(side_effect=[None, {"_id": "backfill_execution_log_source_v1"}])
+    markers_col.update_one = AsyncMock()
+
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = (
+        lambda key: logs_col if key == "execution_logs" else markers_col
+    )
+
+    with patch("app.services.execution_log_service.get_database", return_value=mock_db):
+        await ExecutionLogService.backfill_source_channel()
+        # 修正查询只针对带 api_key_id 但 source 不是 api_key 的记录
+        query = logs_col.update_many.call_args.args[0]
+        assert query["api_key_id"] == {"$ne": ""}
+        assert query["source"] == {"$ne": CHANNEL_API_KEY}
+        markers_col.update_one.assert_awaited_once()
+
+        logs_col.update_many.reset_mock()
+        markers_col.update_one.reset_mock()
+        await ExecutionLogService.backfill_source_channel()
+
+    logs_col.update_many.assert_not_awaited()
+    markers_col.update_one.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -78,6 +124,232 @@ async def test_write_log_failure_does_not_raise() -> None:
     with patch("app.services.execution_log_service.get_database", return_value=mock_db):
         result = await ExecutionLogService.write_log(user_id="user_01")
     assert result is None  # failure returns None, no exception
+
+
+@pytest.mark.asyncio
+async def test_write_log_persists_events() -> None:
+    """write_log 把过程事件随文档落库;缺省为空数组（旧调用方兼容）。"""
+    mock_col = MagicMock()
+    mock_col.insert_one = AsyncMock(return_value=MagicMock(inserted_id="xlog_1"))
+
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: mock_col if key == "execution_logs" else MagicMock()
+
+    with patch("app.services.execution_log_service.get_database", return_value=mock_db):
+        events = [
+            {"t": 0, "e": "tools_resolved", "tools": ["bash"]},
+            {"t": 10, "e": "request_begin", "i": 1},
+        ]
+        await ExecutionLogService.write_log(user_id="user_01", events=events)
+        doc = mock_col.insert_one.call_args.args[0]
+        assert doc["events"] == events
+
+        # 不传 events → 空数组（与模型 default 一致）
+        await ExecutionLogService.write_log(user_id="user_01")
+        doc2 = mock_col.insert_one.call_args_list[1].args[0]
+        assert doc2["events"] == []
+
+
+# ---------------------------------------------------------------------------
+# list_logs 投影 / get_log 详情（执行详情视图）
+# ---------------------------------------------------------------------------
+
+
+def _mock_log_cursor(monkeypatch, rows: list[dict]) -> MagicMock:
+    """把 list_logs 的 find 链替换为返回 rows 的 mock cursor。"""
+    cursor = MagicMock()
+    cursor.sort = MagicMock(return_value=cursor)
+    cursor.skip = MagicMock(return_value=cursor)
+    cursor.limit = MagicMock(return_value=cursor)
+    cursor.to_list = AsyncMock(return_value=rows)
+    col = MagicMock()
+    col.count_documents = AsyncMock(return_value=len(rows))
+    col.find = MagicMock(return_value=cursor)
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: col if key == "execution_logs" else MagicMock()
+    monkeypatch.setattr(
+        "app.services.execution_log_service.get_database", lambda: mock_db
+    )
+    return col
+
+
+@pytest.mark.asyncio
+async def test_list_logs_excludes_events_and_keeps_id(monkeypatch) -> None:
+    """列表投影排除 events（16KB 大字段）、保留 _id（详情跳转键）。"""
+    col = _mock_log_cursor(monkeypatch, [{"_id": "xlog_1", "source": "internal"}])
+
+    await ExecutionLogService.list_logs(source="internal")
+
+    projection = col.find.call_args.args[1]
+    assert projection == {"events": 0}
+
+
+@pytest.mark.asyncio
+async def test_list_logs_filters_by_status(monkeypatch) -> None:
+    """status 筛选进查询（排障常用：只看失败）。"""
+    col = _mock_log_cursor(monkeypatch, [])
+
+    await ExecutionLogService.list_logs(status="error", source="im")
+
+    query = col.find.call_args.args[0]
+    assert query["status"] == "error"
+    assert query["source"] == "im"
+
+
+@pytest.mark.asyncio
+async def test_get_log_returns_doc_with_events(monkeypatch) -> None:
+    """get_log 按 _id 取单条（含 events），timestamp 转 ISO。"""
+    from datetime import UTC, datetime
+
+    col = MagicMock()
+    col.find_one = AsyncMock(
+        return_value={
+            "_id": "xlog_9",
+            "source": "internal",
+            "events": [{"t": 0, "e": "request_begin", "i": 1}],
+            "timestamp": datetime(2026, 9, 23, 8, 0, tzinfo=UTC),
+        }
+    )
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: col if key == "execution_logs" else MagicMock()
+    monkeypatch.setattr(
+        "app.services.execution_log_service.get_database", lambda: mock_db
+    )
+
+    doc = await ExecutionLogService.get_log("xlog_9")
+
+    col.find_one.assert_awaited_once_with({"_id": "xlog_9"})
+    assert doc is not None
+    assert doc["events"][0]["e"] == "request_begin"
+    assert doc["timestamp"].startswith("2026-09-23")
+
+
+@pytest.mark.asyncio
+async def test_get_log_missing_returns_none(monkeypatch) -> None:
+    col = MagicMock()
+    col.find_one = AsyncMock(return_value=None)
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: col if key == "execution_logs" else MagicMock()
+    monkeypatch.setattr(
+        "app.services.execution_log_service.get_database", lambda: mock_db
+    )
+
+    assert await ExecutionLogService.get_log("xlog_gone") is None
+
+
+# ---------------------------------------------------------------------------
+# get_daily_trend — 仪表盘按日聚合
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_daily_trend_fills_missing_days(monkeypatch) -> None:
+    """按日聚合 + 缺日补零：返回连续 N 天，聚合行缺失的日子填 0。"""
+    from datetime import UTC, datetime, timedelta
+
+    today = datetime.now(UTC).date()
+    rows = [
+        # 只有今天和前天有数据，昨天缺
+        {
+            "_id": today.isoformat(),
+            "calls": 12, "tokens": 3400, "failed": 1,
+        },
+        {
+            "_id": (today - timedelta(days=2)).isoformat(),
+            "calls": 5, "tokens": 900, "failed": 0,
+        },
+    ]
+    col = MagicMock()
+    col.aggregate = MagicMock(return_value=_MockAggCursor(rows))
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: col if key == "execution_logs" else MagicMock()
+    monkeypatch.setattr(
+        "app.services.execution_log_service.get_database", lambda: mock_db
+    )
+
+    result = await ExecutionLogService.get_daily_trend(days=3)
+
+    assert len(result) == 3
+    assert [d["date"] for d in result] == [
+        (today - timedelta(days=2)).isoformat(),
+        (today - timedelta(days=1)).isoformat(),
+        today.isoformat(),
+    ]
+    assert result[2]["calls"] == 12 and result[2]["failed"] == 1
+    assert result[1]["calls"] == 0  # 缺日补零
+    assert result[0]["tokens"] == 900
+    # 聚合 match 从 N 天前的 0 点起
+    match_stage = col.aggregate.call_args.args[0][0]["$match"]
+    assert "timestamp" in match_stage
+
+
+@pytest.mark.asyncio
+async def test_get_daily_trend_days_clamped(monkeypatch) -> None:
+    """days 越界钳制到 [1, 90]。"""
+    col = MagicMock()
+    col.aggregate = MagicMock(return_value=_MockAggCursor([]))
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: col if key == "execution_logs" else MagicMock()
+    monkeypatch.setattr(
+        "app.services.execution_log_service.get_database", lambda: mock_db
+    )
+
+    assert len(await ExecutionLogService.get_daily_trend(days=0)) == 1
+    assert len(await ExecutionLogService.get_daily_trend(days=1000)) == 90
+
+
+@pytest.mark.asyncio
+async def test_write_log_derives_other_duration() -> None:
+    """write_log persists duration split and derives other = latency - llm - tool."""
+    mock_col = MagicMock()
+    mock_col.insert_one = AsyncMock(return_value=MagicMock(inserted_id="xlog_1"))
+
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: mock_col if key == "execution_logs" else MagicMock()
+
+    with patch("app.services.execution_log_service.get_database", return_value=mock_db):
+        await ExecutionLogService.write_log(
+            user_id="user_01",
+            latency_ms=10_000,
+            llm_duration_ms=7_000,
+            tool_duration_ms=2_000,
+            ttft_ms=1_200,
+        )
+        doc = mock_col.insert_one.call_args.args[0]
+        assert doc["latency_ms"] == 10_000
+        assert doc["llm_duration_ms"] == 7_000
+        assert doc["tool_duration_ms"] == 2_000
+        assert doc["ttft_ms"] == 1_200
+        # other = 10000 - 7000 - 2000
+        assert doc["other_duration_ms"] == 1_000
+
+
+@pytest.mark.asyncio
+async def test_write_log_clamps_negative_other_to_zero() -> None:
+    """Clock skew (monotonic vs wall) may make llm+tool exceed latency — clamp ≥ 0."""
+    mock_col = MagicMock()
+    mock_col.insert_one = AsyncMock(return_value=MagicMock(inserted_id="xlog_1"))
+
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: mock_col if key == "execution_logs" else MagicMock()
+
+    with patch("app.services.execution_log_service.get_database", return_value=mock_db):
+        await ExecutionLogService.write_log(
+            user_id="user_01",
+            latency_ms=5_000,
+            llm_duration_ms=4_900,
+            tool_duration_ms=200,  # 4900 + 200 > 5000
+        )
+        doc = mock_col.insert_one.call_args.args[0]
+        assert doc["other_duration_ms"] == 0
+
+        # 不传 duration 时默认全 0（兼容 ext 兜底等无 usage 路径）
+        await ExecutionLogService.write_log(user_id="user_01", latency_ms=1_000)
+        doc2 = mock_col.insert_one.call_args_list[1].args[0]
+        assert doc2["llm_duration_ms"] == 0
+        assert doc2["tool_duration_ms"] == 0
+        assert doc2["other_duration_ms"] == 1_000
+        assert doc2["ttft_ms"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +404,88 @@ async def test_get_stats_groups_by_source() -> None:
     assert totals["calls"] == 15  # 10 + 5
     assert totals["tokens"] == 7000
     assert totals["success_rate"] == round(14 / 15 * 100, 1)
+
+
+@pytest.mark.asyncio
+async def test_get_stats_aggregates_duration_split() -> None:
+    """get_stats returns avg duration split (llm / tool / other / ttft) per channel."""
+    agg_rows = [
+        {"_id": CHANNEL_INTERNAL, "calls": 2, "tokens": 100, "input_tokens": 80,
+         "output_tokens": 20, "llm_calls": 2, "avg_latency_ms": 10_000.0,
+         "avg_llm_duration_ms": 7_000.0, "avg_tool_duration_ms": 2_000.0,
+         "avg_other_duration_ms": 1_000.0, "avg_ttft_ms": 1_200.0,
+         "success": 2, "failed": 0},
+    ]
+    mock_col = MagicMock()
+    mock_col.aggregate = MagicMock(return_value=_MockAggCursor(agg_rows))
+    mock_col.count_documents = AsyncMock(return_value=2)
+
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = lambda key: mock_col if key == "execution_logs" else MagicMock()
+
+    with patch("app.services.execution_log_service.get_database", return_value=mock_db):
+        result = await ExecutionLogService.get_stats()
+
+    ch = result["channels"][CHANNEL_INTERNAL]
+    assert ch["avg_latency_ms"] == 10_000
+    assert ch["avg_llm_duration_ms"] == 7_000
+    assert ch["avg_tool_duration_ms"] == 2_000
+    assert ch["avg_other_duration_ms"] == 1_000
+    assert ch["avg_ttft_ms"] == 1_200
+    # 无数据的渠道拆分字段也为 0
+    assert result["channels"][CHANNEL_IM]["avg_llm_duration_ms"] == 0
+
+    # 聚合 pipeline 用 $ifNull 兜底旧文档（无 duration 字段的历史数据）
+    pipeline = mock_col.aggregate.call_args.args[0]
+    group = pipeline[1]["$group"]
+    assert group["avg_llm_duration_ms"]["$avg"]["$ifNull"][0] == "$llm_duration_ms"
+    assert group["avg_llm_duration_ms"]["$avg"]["$ifNull"][1] == 0
+
+
+@pytest.mark.asyncio
+async def test_get_stats_totals_are_weighted_average() -> None:
+    """totals 的 avg_* 是按调用次数加权平均，而非跨渠道简单相加。"""
+    agg_rows = [
+        {"_id": CHANNEL_INTERNAL, "calls": 100, "tokens": 1000, "input_tokens": 800,
+         "output_tokens": 200, "llm_calls": 100, "avg_latency_ms": 10_000.0,
+         "avg_llm_duration_ms": 7_000.0, "avg_tool_duration_ms": 2_000.0,
+         "avg_other_duration_ms": 1_000.0, "avg_ttft_ms": 1_200.0,
+         "success": 100, "failed": 0},
+        {"_id": CHANNEL_API_KEY, "calls": 1, "tokens": 10, "input_tokens": 5,
+         "output_tokens": 5, "llm_calls": 1, "avg_latency_ms": 60_000.0,
+         "avg_llm_duration_ms": 40_000.0, "avg_tool_duration_ms": 15_000.0,
+         "avg_other_duration_ms": 5_000.0, "avg_ttft_ms": 800.0,
+         "success": 1, "failed": 0},
+    ]
+    mock_col = MagicMock()
+    mock_col.aggregate = MagicMock(return_value=_MockAggCursor(agg_rows))
+    mock_col.count_documents = AsyncMock(return_value=101)
+
+    mock_db = MagicMock()
+    mock_db.__getitem__.side_effect = (
+        lambda key: mock_col if key == "execution_logs" else MagicMock()
+    )
+
+    with patch("app.services.execution_log_service.get_database", return_value=mock_db):
+        result = await ExecutionLogService.get_stats()
+
+    totals = result["totals"]
+    total_calls = totals["calls"]
+    assert total_calls == 101
+    # 加权平均 Σ(calls_i×avg_i)/Σ(calls_i)；简单相加（错误实现）会是 70_000
+    assert totals["avg_latency_ms"] == round(
+        (100 * 10_000 + 1 * 60_000) / total_calls, 0,
+    )
+    assert totals["avg_llm_duration_ms"] == round(
+        (100 * 7_000 + 1 * 40_000) / total_calls, 0,
+    )
+    assert totals["avg_tool_duration_ms"] == round(
+        (100 * 2_000 + 1 * 15_000) / total_calls, 0,
+    )
+    assert totals["avg_ttft_ms"] == round(
+        (100 * 1_200 + 1 * 800) / total_calls, 0,
+    )
+    assert totals["success_rate"] == 100.0
 
 
 # ---------------------------------------------------------------------------

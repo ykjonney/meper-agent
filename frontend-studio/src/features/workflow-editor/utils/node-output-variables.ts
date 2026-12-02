@@ -21,6 +21,12 @@ export interface NodeOutputField {
 
 /**
  * 节点类型 → 输出字段列表
+ *
+ * agent 节点为 API 返回体模型（v3 契约）：固定字段（response/agent_id/
+ * files/usage）由引擎恒定提供；abort 时未配信息不足分支则节点直接失败
+ * （原因见 error_message），配了则 response 承载 abort 原因并走该分支。
+ * response 的结构化字段由 config.response_schema 声明，
+ * 见 getEffectiveOutputVariables 的合并逻辑。
  */
 export const NODE_OUTPUT_VARIABLES: Record<string, NodeOutputField[]> = {
   start: [
@@ -30,14 +36,13 @@ export const NODE_OUTPUT_VARIABLES: Record<string, NodeOutputField[]> = {
     { name: 'output_mapping', label: '输出映射', type: 'object', description: '输出字段映射结果' },
   ],
   agent: [
-    { name: 'response', label: 'Agent 响应', type: 'string', description: 'Agent 的输出文本' },
+    { name: 'response', label: 'Agent 响应', type: 'any', description: '核心内容：默认文本；声明返回结构后为原生对象/数组（{{node.response.字段}} 直接取值）；abort 走信息不足分支时为终止原因' },
     { name: 'agent_id', label: 'Agent ID', type: 'string', description: '执行的 Agent ID' },
+    { name: 'files', label: '产出文件', type: 'object', description: '生成的文件列表（{{node.files.0.file_id}} 取第一个文件的 ID）' },
+    { name: 'usage', label: 'Token 用量', type: 'object', description: '本次执行的 token 用量（{{node.usage.total_tokens}}）' },
   ],
   tool: [
-    { name: 'tool_name', label: '工具名称', type: 'string', description: '调用的工具名称' },
-    { name: 'tool_description', label: '工具描述', type: 'string', description: '工具的描述信息' },
-    { name: 'instructions', label: '工具指令', type: 'string', description: '工具的执行指令' },
-    { name: 'result', label: '执行结果', type: 'any', description: 'MCP 工具执行返回的结果' },
+    { name: 'result', label: '执行结果', type: 'any', description: '工具执行返回（openapi 为响应内容、code 为返回值、MCP 为调用结果；声明了返回结构时可在下方直接点选字段；工具失败即工作流报错停止）' },
   ],
   gateway: [
     { name: 'selected_branch', label: '选中分支', type: 'string', description: '匹配到的条件分支' },
@@ -59,7 +64,68 @@ export const NODE_OUTPUT_VARIABLES: Record<string, NodeOutputField[]> = {
     { name: 'child_output', label: '子任务输出', type: 'any', description: '子工作流的执行结果' },
     { name: 'workflow_id', label: '工作流 ID', type: 'string', description: '子工作流的模板 ID' },
   ],
+  kb_search: [
+    { name: 'results', label: '检索结果', type: 'object', description: '命中的知识块列表（{{node.results.0.text}} 取第一个的内容）' },
+    { name: 'query', label: '查询词', type: 'string', description: '实际使用的检索查询' },
+  ],
+  loop: [
+    { name: 'iterations', label: '实际轮数', type: 'number', description: '循环实际执行的轮数（1..max_iterations）' },
+    { name: 'converged', label: '是否收敛', type: 'boolean', description: '收敛表达式是否达成（false=达上限退出）；下游条件边可按 {{node.converged}} 路由（收敛走一支、达上限走另一支）' },
+    { name: 'rounds', label: '逐轮历史', type: 'object', description: '每轮体成员输出的不可变快照（{{node.rounds.1.writer.response}} 回看第 1 轮；体成员裸键 {{writer.response}} 恒为最新轮）' },
+  ],
 }
+
+/* ─── agent response 声明结构 → 平铺输出字段 ─── */
+
+interface _ResponseFieldLike {
+  name?: string
+  type?: string
+  is_list?: boolean
+  description?: string
+  fields?: _ResponseFieldLike[]
+}
+
+/** 把字段声明 schema 递归平铺为 <prefix>.xxx 引用项（agent 用 response 前缀，
+ * 工具用 result 前缀）。列表字段用示例下标 0（Jinja 数字下标语法）。 */
+function declaredFieldsToOutputs(schema: unknown, prefix: string): NodeOutputField[] {
+  if (!schema || typeof schema !== 'object') return []
+  const s = schema as { type?: string; fields?: _ResponseFieldLike[] }
+  if (s.type !== 'object' && s.type !== 'array') return []
+  const effectivePrefix = s.type === 'array' ? `${prefix}.0` : prefix
+  const toFieldType = (t?: string): NodeOutputField['type'] => {
+    if (t === 'number' || t === 'boolean') return t
+    if (t === 'object') return 'object'
+    return 'string' // string / enum 都按 string 提示
+  }
+  const out: NodeOutputField[] = []
+  const walk = (fields: _ResponseFieldLike[] | undefined, base: string) => {
+    for (const f of fields ?? []) {
+      if (!f?.name) continue
+      // 列表字段 → response.x.0；对象列表 → 每元素结构提示
+      const fieldPath = f.is_list ? `${base}.${f.name}.0` : `${base}.${f.name}`
+      out.push({
+        name: fieldPath,
+        label: f.name,
+        type: toFieldType(f.type),
+        description: (f.is_list ? '列表字段，下标取值（如 .0）' : '') + (f.description ?? ''),
+      })
+      if (f.type === 'object') {
+        walk(f.fields, fieldPath)
+      }
+    }
+  }
+  walk(s.fields, effectivePrefix)
+  return out
+}
+
+/** 工具节点的透传输出（存量 markdown/skill 来源——本节点不执行，
+ * 说明书交给下游 Agent 节点消费）。直调来源（openapi/code/mcp）只有 result。 */
+const TOOL_PASSTHROUGH_OUTPUTS: NodeOutputField[] = [
+  { name: 'tool_name', label: '工具名称', type: 'string', description: '透传的工具名称（供下游 Agent 引用）' },
+  { name: 'tool_description', label: '工具描述', type: 'string', description: '透传的工具描述（供下游 Agent 引用）' },
+  { name: 'instructions', label: '工具指令', type: 'string', description: '透传的工具使用说明（供下游 Agent 执行）' },
+  { name: 'params', label: '参数', type: 'object', description: '本节点配置的参数（随说明书透传）' },
+]
 
 /**
  * 获取指定节点类型的输出字段列表（静态表）
@@ -73,11 +139,31 @@ export function getNodeOutputFields(nodeType: string): NodeOutputField[] {
 /**
  * 获取节点的有效输出变量列表。
  *
- * 优先级：
- * 1. config.output_variables（用户自定义）
- * 2. 静态表 NODE_OUTPUT_VARIABLES（向后兼容）
+ * - agent 节点：固定字段（API 返回体承诺）∪ response 声明结构的平铺字段。
+ *   忽略 config.output_variables——那是旧前端自动初始化的装饰值（后端从不
+ *   消费），且会遮蔽固定字段。
+ * - 其他节点：优先 config.output_variables（start 的输入参数定义等真实
+ *   声明），否则回退静态表。
  */
 export function getEffectiveOutputVariables(node: WorkflowNode): VariableDefinition[] | NodeOutputField[] {
+  if (node.type === 'agent') {
+    return [
+      ...(NODE_OUTPUT_VARIABLES.agent ?? []),
+      ...declaredFieldsToOutputs((node.config as Record<string, unknown> | undefined)?.response_schema, 'response'),
+    ]
+  }
+  // 工具节点按来源分流：直调（openapi/code/mcp）= result + success/error +
+  // 返回字段声明平铺（工具选择时快照进 config.tool_output_schema）；
+  // 透传（markdown/skill）输出说明书字段供下游 Agent 消费
+  if (node.type === 'tool') {
+    const cfg = (node.config as Record<string, unknown> | undefined) ?? {}
+    const toolSource = String(cfg.tool_source ?? '')
+    if (toolSource === 'markdown' || toolSource === 'skill') return TOOL_PASSTHROUGH_OUTPUTS
+    return [
+      ...(NODE_OUTPUT_VARIABLES.tool ?? []),
+      ...declaredFieldsToOutputs(cfg.tool_output_schema, 'result'),
+    ]
+  }
   const userDefined = node.config?.output_variables
   if (Array.isArray(userDefined) && userDefined.length > 0) {
     return userDefined as VariableDefinition[]

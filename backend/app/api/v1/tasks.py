@@ -1,14 +1,10 @@
 """Task API endpoints — CRUD, state transitions, intervention, stats."""
-import hashlib
-import json
-import re
-from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 
-from app.core.errors import ValidationError as AppValidationError
+from app.core.errors import NotFoundError
 from app.core.security import get_current_user
-from app.models.task import TaskStatus, utc_now
+from app.models.task import TaskStatus
 from app.schemas.common import PaginatedResponse
 from app.schemas.file_library import FileRefResponse
 from app.schemas.task import (
@@ -24,6 +20,11 @@ from app.schemas.task import (
 )
 from app.schemas.user import UserResponse
 from app.services.task_service import TaskService
+from app.services.workflow_service import (
+    WorkflowService,
+    extract_input_schema,
+    validate_workflow_input,
+)
 
 router = APIRouter(
     prefix="/tasks",
@@ -35,11 +36,27 @@ router = APIRouter(
 # ── Helpers ──
 
 
+def _ensure_task_access(doc: dict, current_user: UserResponse) -> None:
+    """Enforce per-user data isolation on a Task document.
+
+    Non-admin users may only access Tasks they own (``created_by``); the
+    same rule as triggers. Returns 404 (not 403) on violation so task
+    existence is not leaked across users.
+    """
+    if current_user.role != "admin" and doc.get("created_by", "") != current_user.id:
+        raise NotFoundError(
+            code="TASK_NOT_FOUND",
+            message=f"Task {doc['_id']} 不存在",
+            details={"task_id": doc["_id"]},
+        )
+
+
 def _doc_to_full_response(doc: dict) -> TaskResponse:
     """Convert a raw MongoDB document to full TaskResponse."""
     return TaskResponse(
         id=doc["_id"],
         workflow_id=doc["workflow_id"],
+        agent_id=doc.get("agent_id", ""),
         workflow_version=doc.get("workflow_version", ""),
         status=TaskStatus(doc["status"]),
         input=doc.get("input", {}),
@@ -48,6 +65,7 @@ def _doc_to_full_response(doc: dict) -> TaskResponse:
         call_chain=doc.get("call_chain", []),
         parent_task_id=doc.get("parent_task_id"),
         created_by=doc.get("created_by", ""),
+        created_by_name=doc.get("created_by_name", ""),
         created_by_type=doc.get("created_by_type", "user"),
         version=doc.get("version", 1),
         timeline=doc.get("timeline", []),
@@ -67,12 +85,14 @@ def _doc_to_summary(doc: dict) -> TaskSummary:
     return TaskSummary(
         id=doc["_id"],
         workflow_id=doc["workflow_id"],
+        agent_id=doc.get("agent_id", ""),
         workflow_version=doc.get("workflow_version", ""),
         status=TaskStatus(doc["status"]),
         input=doc.get("input", {}),
         output=doc.get("output"),
         parent_task_id=doc.get("parent_task_id"),
         created_by=doc.get("created_by", ""),
+        created_by_name=doc.get("created_by_name", ""),
         created_by_type=doc.get("created_by_type", "user"),
         version=doc.get("version", 1),
         error=doc.get("error"),
@@ -89,64 +109,6 @@ def _doc_to_summary(doc: dict) -> TaskSummary:
 # ── Endpoints ──
 
 
-def _sanitize_node_id(node_id: str) -> str:
-    """Sanitize a node id for use in a variables key.
-
-    Produces a collision-resistant key by combining a sanitized version of the
-    original id (so the result is still readable and expression-friendly) with a
-    short hash suffix (so distinct ids that happen to sanitize to the same
-    string do not silently overwrite each other's decisions).
-    """
-    sanitized = re.sub(r"[^a-zA-Z0-9_]", "_", node_id) or "node"
-    digest = hashlib.sha1(node_id.encode("utf-8")).hexdigest()[:6]
-    return f"{sanitized}_{digest}"
-
-
-def _normalize_comment(raw: str | dict[str, Any] | None) -> Any:
-    """把 comment 输入归一化为「值本身」，用于写入 variables。
-
-    设计目标：comment 在 variables 里始终存值本身，下游 ``{{node.comment}}``
-    引用行为与改造前保持一致（text 存 string，json 存 object）。
-
-    - None / 空 → ""（保持现有行为）
-    - str → 原样返回（向后兼容）
-    - {"type": "text", "value": v} → 返回 v（string）
-    - {"type": "json", "value": v} → 返回 v（dict/list 原样，可被 ``{{node.comment.field}}`` 钻取）
-    - 未知 type / 结构异常 → 兜底当文本处理
-    """
-    if raw is None or raw == "":
-        return ""
-    if isinstance(raw, str):
-        return raw
-    if isinstance(raw, dict):
-        ctype = raw.get("type")
-        value = raw.get("value")
-        if ctype == "json":
-            return value
-        # text 或未知 type：统一当文本处理
-        if isinstance(value, str):
-            return value
-        return str(value) if value is not None else ""
-    return str(raw)
-
-
-def _comment_to_text(raw: str | dict[str, Any] | None) -> str:
-    """把 comment 渲染成纯文本，用于 error_message、timeline 等可读展示场景。"""
-    if raw is None or raw == "":
-        return ""
-    if isinstance(raw, str):
-        return raw
-    if isinstance(raw, dict):
-        value = raw.get("value")
-        if raw.get("type") == "json":
-            try:
-                return json.dumps(value, ensure_ascii=False)
-            except (TypeError, ValueError):
-                return str(value)
-        return value if isinstance(value, str) else str(value or "")
-    return str(raw)
-
-
 @router.post(
     "",
     response_model=TaskResponse,
@@ -159,15 +121,27 @@ async def create_task(
 ) -> TaskResponse:
     """Create a new Task in pending status.
 
-    The Task will be created and associated with the given workflow.
-    Actual execution is handled by the Workflow Engine (Story 4-9).
+    双目标：workflow_id（工作流模板，input 按变量表单校验）或 agent_id
+    （委派已发布 Agent，input = {"instruction": ...}）。Actual execution
+    is handled by the Workflow Engine or AgentTaskRunner（同一 Celery 入口
+    分流）。
     """
+    # agent 目标跳过 workflow input_schema 校验（instruction 文本非变量表单）
+    if not body.agent_id:
+        wf_doc = await WorkflowService.get(body.workflow_id)
+        if wf_doc is not None:
+            input_schema = extract_input_schema(wf_doc.get("nodes", []))
+            if input_schema:
+                validate_workflow_input(body.input, input_schema)
+
     doc = await TaskService.create_task(
         workflow_id=body.workflow_id,
+        agent_id=body.agent_id,
         input_data=body.input,
         created_by=current_user.id,
         created_by_type="user",
         scheduled_at=body.scheduled_at,
+        token_budget=body.token_budget,
     )
     return _doc_to_full_response(doc)
 
@@ -185,8 +159,17 @@ async def list_tasks(
     workflow_id: str | None = Query(default=None),
     trigger_id: str | None = Query(default=None),
     source: str | None = Query(default=None),
+    current_user: UserResponse = Depends(get_current_user),
 ) -> TaskListResponse:
-    """List Tasks with optional filtering and pagination."""
+    """List Tasks with optional filtering and pagination.
+
+    Data isolation: non-admin users always see only their own Tasks
+    (``created_by = current_user.id``, the query param is ignored);
+    admins see all Tasks by default and may pass ``created_by`` to
+    filter for a specific user.
+    """
+    if current_user.role != "admin":
+        created_by = current_user.id
     status_enum = TaskStatus(status) if status else None
     items, total = await TaskService.list_tasks(
         page=page,
@@ -210,9 +193,16 @@ async def list_tasks(
     response_model=TaskStatsResponse,
     summary="Get Task statistics",
 )
-async def get_task_stats() -> TaskStatsResponse:
-    """Get concurrency and Task statistics (running/pending counts)."""
-    stats = await TaskService.get_stats()
+async def get_task_stats(
+    current_user: UserResponse = Depends(get_current_user),
+) -> TaskStatsResponse:
+    """Get concurrency and Task statistics (running/pending counts).
+
+    Non-admin users get stats scoped to their own Tasks; admins get
+    the global view.
+    """
+    scope_user = None if current_user.role == "admin" else current_user.id
+    stats = await TaskService.get_stats(created_by=scope_user)
     return TaskStatsResponse(**stats)
 
 
@@ -221,9 +211,13 @@ async def get_task_stats() -> TaskStatsResponse:
     response_model=TaskResponse,
     summary="Get Task detail",
 )
-async def get_task(task_id: str) -> TaskResponse:
+async def get_task(
+    task_id: str,
+    current_user: UserResponse = Depends(get_current_user),
+) -> TaskResponse:
     """Get full Task detail including variables and timeline."""
     doc = await TaskService.get_task_or_404(task_id)
+    _ensure_task_access(doc, current_user)
     return _doc_to_full_response(doc)
 
 
@@ -232,8 +226,13 @@ async def get_task(task_id: str) -> TaskResponse:
     status_code=204,
     summary="Delete a terminal Task",
 )
-async def delete_task(task_id: str) -> None:
+async def delete_task(
+    task_id: str,
+    current_user: UserResponse = Depends(get_current_user),
+) -> None:
     """Delete a terminal-state Task (completed/failed/cancelled)."""
+    doc = await TaskService.get_task_or_404(task_id)
+    _ensure_task_access(doc, current_user)
     await TaskService.delete_task(task_id)
 
 
@@ -247,7 +246,7 @@ async def intervene_task(
     body: TaskIntervene,
     current_user: UserResponse = Depends(get_current_user),
 ) -> TaskInterveneResponse:
-    """Intervene a Task: approve, reject, skip, cancel, resume, retry.
+    """Intervene a Task: approve, reject, skip, cancel, resume, retry, rewind.
 
     Action flows:
     - approve: transition(RUNNING) → write decision to variables → resume
@@ -255,206 +254,29 @@ async def intervene_task(
     - reject: transition(FAILED) → no resume
     - cancel: transition(CANCELLED)
     - resume: transition(RUNNING) → resume
-    - retry: transition(PENDING) → clear checkpoint/error → start workflow
+    - retry: clear checkpoint/error → start workflow
+    - rewind: trim target + downstream → resume
 
-    Requires ``version`` field for optimistic locking.
-    Returns 409 on version conflict.
+    Core logic lives in ``TaskService.intervene`` (shared with the external
+    API-Key endpoint). Requires ``version`` field for optimistic locking;
+    returns 409 on version conflict.
     """
-    valid_actions = {"approve", "reject", "skip", "cancel", "resume", "retry", "rewind"}
+    # Authorize BEFORE mutating — an unauthorized caller must not be able
+    # to transition someone else's Task.
+    task_doc = await TaskService.get_task_or_404(task_id)
+    _ensure_task_access(task_doc, current_user)
 
-    if body.action not in valid_actions:
-        raise AppValidationError(
-            code="TASK_INVALID_ACTION",
-            message=f"不支持的操作: {body.action}",
-        )
-
-    # Get current task document for checkpoint info
-    doc = await TaskService.get_task_or_404(task_id)
-
-    # Guard: approve/reject/skip require WAITING_HUMAN. If a timeout or another
-    # actor has already moved the task out of that state, the optimistic-lock
-    # check inside transition_task will return 409 — but rejecting early with a
-    # 4xx gives a clearer signal and avoids writing variables for a decision
-    # that the workflow is no longer waiting on.
-    if body.action in {"approve", "reject", "skip"} and doc.get("status") != TaskStatus.WAITING_HUMAN.value:
-        raise AppValidationError(
-            code="TASK_NOT_WAITING_HUMAN",
-            message=f"任务当前状态为 {doc.get('status')},无法执行 {body.action}",
-        )
-
-    if body.action == "approve":
-        # Transition waiting_human → running
-        doc = await TaskService.transition_task(
-            task_id=task_id,
-            to_status=TaskStatus.RUNNING,
-            triggered_by=current_user.id,
-            triggered_by_type="user",
-            timeline_event_type="approve",
-            timeline_data={"comment": _comment_to_text(body.comment), "action": "approve"},
-        )
-        # Write decision to variables
-        checkpoint_data = doc.get("checkpoint", {})
-        human_node_id = checkpoint_data.get("paused_at_node", "") if checkpoint_data else ""
-        if human_node_id:
-            decision_data = {
-                "decision": "approve",
-                "comment": _normalize_comment(body.comment),
-                "approver": current_user.id,
-                "decided_at": utc_now().isoformat(),
-            }
-            # Merge decision fields into the human node's own variable key
-            # so that ``{{node_id.comment}}`` resolves correctly after resume.
-            current_node_vars = dict(
-                (doc.get("variables") or {}).get(human_node_id) or {}
-            )
-            current_node_vars.update(decision_data)
-            await TaskService.update_variables(
-                task_id=task_id,
-                variables={
-                    f"human_decision_{_sanitize_node_id(human_node_id)}": decision_data,
-                    human_node_id: current_node_vars,
-                },
-                version=doc.get("version", 1),
-                reason=body.comment,
-                triggered_by=current_user.id,
-            )
-        # Resume workflow execution
-        TaskService.resume_task_execution(task_id)
-
-    elif body.action == "skip":
-        # Transition waiting_human → running
-        doc = await TaskService.transition_task(
-            task_id=task_id,
-            to_status=TaskStatus.RUNNING,
-            triggered_by=current_user.id,
-            triggered_by_type="user",
-            timeline_event_type="skip",
-            timeline_data={"comment": _comment_to_text(body.comment), "action": "skip"},
-        )
-        # Resume workflow execution (no decision written)
-        TaskService.resume_task_execution(task_id)
-
-    elif body.action == "reject":
-        # Transition waiting_human → failed (no resume)
-        doc = await TaskService.transition_task(
-            task_id=task_id,
-            to_status=TaskStatus.FAILED,
-            triggered_by=current_user.id,
-            triggered_by_type="user",
-            timeline_event_type="reject",
-            timeline_data={"comment": _comment_to_text(body.comment), "action": "reject"},
-            error_info={
-                "error_message": f"人工驳回: {_comment_to_text(body.comment) or '无原因'}",
-                "error_code": "HUMAN_REJECTED",
-            },
-        )
-        # Write decision to variables
-        checkpoint_data = doc.get("checkpoint", {})
-        human_node_id = checkpoint_data.get("paused_at_node", "") if checkpoint_data else ""
-        if human_node_id:
-            decision_data = {
-                "decision": "reject",
-                "comment": _normalize_comment(body.comment),
-                "approver": current_user.id,
-                "decided_at": utc_now().isoformat(),
-            }
-            # Merge decision fields into the human node's own variable key
-            # so that ``{{node_id.comment}}`` resolves correctly after resume.
-            current_node_vars = dict(
-                (doc.get("variables") or {}).get(human_node_id) or {}
-            )
-            current_node_vars.update(decision_data)
-            await TaskService.update_variables(
-                task_id=task_id,
-                variables={
-                    f"human_decision_{_sanitize_node_id(human_node_id)}": decision_data,
-                    human_node_id: current_node_vars,
-                },
-                version=doc.get("version", 1),
-                reason=body.comment,
-                triggered_by=current_user.id,
-            )
-
-    elif body.action == "cancel":
-        # Transition to cancelled (CANCELLED is now a recoverable paused state)
-        doc = await TaskService.transition_task(
-            task_id=task_id,
-            to_status=TaskStatus.CANCELLED,
-            triggered_by=current_user.id,
-            triggered_by_type="user",
-            timeline_event_type="cancel",
-            timeline_data={"reason": body.reason or "", "action": "cancel"},
-        )
-        # Notify the running worker to stop (best-effort revoke as backup;
-        # the engine also cooperatively checks the DB flag at node boundaries
-        # and inside the agent REACT loop).
-        await TaskService.cancel_running_task(task_id)
-
-    elif body.action == "resume":
-        # Transition waiting_human → running  OR  cancelled → running
-        doc = await TaskService.transition_task(
-            task_id=task_id,
-            to_status=TaskStatus.RUNNING,
-            triggered_by=current_user.id,
-            triggered_by_type="user",
-            timeline_event_type="resume",
-            timeline_data={"reason": body.reason or "", "action": "resume"},
-        )
-        # Resume workflow execution (from checkpoint — works for both
-        # waiting_human and cancelled states).
-        TaskService.resume_task_execution(task_id)
-
-    elif body.action == "retry":
-        # Transition failed → running（直接重新执行，不经过 pending，
-        # 因为看板不显示 pending 状态的 task，经过 pending 如果派发失败会"消失"）。
-        doc = await TaskService.transition_task(
-            task_id=task_id,
-            to_status=TaskStatus.RUNNING,
-            triggered_by=current_user.id,
-            triggered_by_type="user",
-            timeline_event_type="retry",
-            timeline_data={"reason": body.reason or "", "action": "retry"},
-        )
-        # 重试 = 重新开始：清除所有运行时数据 + 附属文件 + checkpointer。
-        # 让 task 回到初始状态后从头执行。
-        from app.db.mongodb import get_database
-        db = get_database()
-        await db["tasks"].update_one(
-            {"_id": task_id},
-            {
-                "$set": {
-                    "output": None,
-                    "variables": {},
-                    "variable_snapshots": [],
-                    "call_chain": [],
-                    "timeline": [],
-                    "error": None,
-                    "checkpoint": None,
-                    "celery_task_id": "",
-                    "updated_at": utc_now(),
-                }
-            },
-        )
-        # 清理附属数据：FileRef/FileUsage + workspace 文件 + checkpointer
-        await TaskService._cleanup_task_artifacts(task_id, delete_workspace=True)
-        # Start workflow execution from scratch
-        TaskService.resume_task_execution(task_id)
-
-    elif body.action == "rewind":
-        # Rewind: trim target_node_id + downstream from checkpoint, optionally
-        # merge variables, atomically transition waiting_human → running, then
-        # resume (engine re-executes target + downstream; untrimmed skipped).
-        # WAITING_HUMAN / checkpoint / target validation is enforced inside
-        # rewind_task (raises ConflictError/ValidationError → ExceptionMiddleware
-        # maps to 409/422). No try/except needed here, same as approve/reject.
-        doc = await TaskService.rewind_task(
-            task_id=task_id,
-            target_node_id=body.target_node_id or "",
-            variables=body.variables,
-            comment=body.comment,
-            triggered_by=current_user.id,
-            version=body.version,
-        )
+    doc = await TaskService.intervene(
+        task_id=task_id,
+        action=body.action,
+        comment=body.comment,
+        version=body.version,
+        reason=body.reason,
+        target_node_id=body.target_node_id,
+        variables=body.variables,
+        triggered_by=current_user.id,
+        triggered_by_type="user",
+    )
 
     action_messages = {
         "approve": "审批通过",
@@ -482,8 +304,11 @@ async def intervene_task(
 async def list_task_audit_logs(
     task_id: str,
     limit: int = Query(default=50, ge=1, le=200),
+    current_user: UserResponse = Depends(get_current_user),
 ) -> PaginatedResponse:
     """List audit log entries for a Task."""
+    doc = await TaskService.get_task_or_404(task_id)
+    _ensure_task_access(doc, current_user)
     logs = await TaskService.list_audit_logs(task_id=task_id, limit=limit)
     return PaginatedResponse(
         total=len(logs),
@@ -511,14 +336,16 @@ async def list_task_outputs(
     newest-first order.
 
     The task is loaded first to confirm it exists and to authorize the
-    caller; files are scoped by ``origin_id=task_id`` to the specific task.
+    caller (per-user isolation on ``created_by``); files are scoped by
+    ``origin_id=task_id`` to the specific task.
     """
     from app.models.file_library import FileConsumerKind
     from app.services.file_service import FileService
     from app.services.file_storage import LocalFileStorage
 
     # 404 if the task itself doesn't exist — clearer signal than an empty list.
-    await TaskService.get_task_or_404(task_id)
+    doc = await TaskService.get_task_or_404(task_id)
+    _ensure_task_access(doc, current_user)
 
     file_service = FileService(LocalFileStorage())
     cursor = file_service._file_refs().find(
@@ -538,7 +365,11 @@ async def list_task_outputs(
     response_model=NodeTimelineResponse,
     summary="Get Agent node execution detail",
 )
-async def get_node_timeline(task_id: str, node_id: str) -> NodeTimelineResponse:
+async def get_node_timeline(
+    task_id: str,
+    node_id: str,
+    current_user: UserResponse = Depends(get_current_user),
+) -> NodeTimelineResponse:
     """Return the full execution trace (thinking/tool_call/tool_result/text) of
     an Agent node, read on demand from the LangGraph checkpointer thread.
 
@@ -550,30 +381,54 @@ async def get_node_timeline(task_id: str, node_id: str) -> NodeTimelineResponse:
     Returns 404 when the node has no checkpoint yet (e.g. it never executed or
     failed before the agent call).
     """
-    from app.core.errors import NotFoundError
     from app.engine.harness_integration import get_checkpointer
     from app.services.message_converters import messages_to_timeline_entries
 
-    # Confirm the task exists (404 otherwise).
-    await TaskService.get_task_or_404(task_id)
+    # Confirm the task exists (404 otherwise) + per-user isolation.
+    doc = await TaskService.get_task_or_404(task_id)
+    _ensure_task_access(doc, current_user)
 
     thread_id = f"{task_id}_{node_id}"
     checkpointer = get_checkpointer()
     tuple_ = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id}})
 
-    if tuple_ is None or not tuple_.checkpoint:
+    # 循环体成员聚合读取：fresh thread_policy 的会话按轮存在
+    # ``{task}_{node}_rN`` 独立 thread 里（枚举上限与校验器
+    # LOOP_MAX_ITERATIONS_LIMIT 对齐=100，枚举便宜），只读 base thread
+    # 会永远"无执行记录"。continue 策略数据在 base thread，两种策略都
+    # 聚合成轮序视图（轮与轮以 user 输入自然分界）。
+    messages: list = []
+    if tuple_ is not None and tuple_.checkpoint:
+        messages.extend(tuple_.checkpoint.get("channel_values", {}).get("messages", []))
+    from app.engine.workflow.validator import LOOP_MAX_ITERATIONS_LIMIT as _MAX_ITERS
+    for rnd in range(1, _MAX_ITERS + 1):
+        rt = await checkpointer.aget_tuple(
+            {"configurable": {"thread_id": f"{thread_id}_r{rnd}"}},
+        )
+        if rt is not None and rt.checkpoint:
+            messages.extend(rt.checkpoint.get("channel_values", {}).get("messages", []))
+
+    if not messages:
         raise NotFoundError(
             code="NODE_TIMELINE_NOT_FOUND",
             message=f"节点 {node_id} 无执行记录",
         )
+    # 执行明细是调试视图：thinking 块必须渲染（不受 enable_thinking 开关
+    # 过滤——节点输出契约 v3 已移除 thinking 字段，这里是唯一查看处）。
+    timeline = messages_to_timeline_entries(
+        messages, enable_thinking=True, include_user=True,
+    )
 
-    messages = tuple_.checkpoint.get("channel_values", {}).get("messages", [])
-    timeline = messages_to_timeline_entries(messages, include_user=True)
+    # SystemMessage 永不渲染为 entry，计入 count 只会让「N 条消息」与实际
+    # 渲染条数对不上——按可渲染消息计数。
+    from langchain_core.messages import SystemMessage
+
+    renderable = sum(1 for m in messages if not isinstance(m, SystemMessage))
 
     return NodeTimelineResponse(
         task_id=task_id,
         node_id=node_id,
         thread_id=thread_id,
         timeline=[NodeTimelineEntry(**e) for e in timeline],
-        message_count=len(messages),
+        message_count=renderable,
     )

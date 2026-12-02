@@ -24,9 +24,21 @@ export interface Tool {
   source: string
   source_file: string
   mcp_connection_id: string
+  /** 自定义工具定义（openapi/code）——schema 与定义本体；org_user_args 为
+   * 工具级凭证（sensitive 字段 enc: 密文，非敏感明文），供凭证弹窗回显 */
+  user_args_schema?: Record<string, unknown>
+  llm_args_schema?: Record<string, unknown>
+  endpoint?: Record<string, unknown>
+  code?: string
+  org_user_args?: Record<string, unknown>
   version: number
   tags: string[]
+  /** 官方自定义工具启停（active|disabled；无字段=存量视为 active） */
+  status?: string
+  avatar: string
   files: SkillFile[]
+  created_by?: string
+  stats?: { load_count?: number; up?: number; down?: number }
   created_at: string
   updated_at: string
 }
@@ -35,7 +47,7 @@ export interface ToolListParams {
   page?: number
   page_size?: number
   name?: string
-  /** Filter by source: markdown / mcp / builtin */
+  /** Filter by source: markdown / mcp / openapi / code */
   source?: string
   /** Filter by MCP connection ID */
   mcp_connection_id?: string
@@ -120,6 +132,30 @@ export const toolsApi = {
   },
 
   /**
+   * Enable/disable an official custom tool (tool:write).
+   * 启用校验定义与凭证完整性；停用后 Agent 绑定/工作流/组织库统一跳过。
+   */
+  async setToolStatus(toolId: string, status: 'active' | 'disabled'): Promise<Tool> {
+    const res = await apiClient.post<Tool>(
+      `/api/v1/tools/${encodeURIComponent(toolId)}/status`,
+      { status },
+    )
+    return res.data
+  },
+
+  /**
+   * Configure org-level credentials for an official custom tool (tool:write).
+   * 工具级统一凭证：admin 配置一次，Agent 绑定/工作流直调共用。
+   */
+  async saveOrgArgs(toolId: string, userArgs: Record<string, unknown>): Promise<Tool> {
+    const res = await apiClient.put<Tool>(
+      `/api/v1/tools/${encodeURIComponent(toolId)}/args`,
+      { user_args: userArgs },
+    )
+    return res.data
+  },
+
+  /**
    * Upload Skill files (single files or a whole directory).
    * POST /api/v1/tools/upload
    *
@@ -156,6 +192,29 @@ export const toolsApi = {
    */
   async remove(toolId: string): Promise<void> {
     await apiClient.delete(`/api/v1/tools/${encodeURIComponent(toolId)}`)
+  },
+
+  /**
+   * Upload a Skill/Tool avatar image (cropped PNG blob).
+   * POST /api/v1/tools/{id}/avatar (multipart) → returns { avatar: url }.
+   */
+  async uploadAvatar(toolId: string, file: Blob): Promise<string> {
+    const form = new FormData()
+    form.append('file', file, 'avatar.png')
+    const res = await apiClient.post<{ avatar: string }>(
+      `/api/v1/tools/${encodeURIComponent(toolId)}/avatar`,
+      form,
+      { headers: { 'Content-Type': 'multipart/form-data' } },
+    )
+    return res.data.avatar
+  },
+
+  /**
+   * Remove a Skill/Tool avatar (revert to default logo).
+   * DELETE /api/v1/tools/{id}/avatar
+   */
+  async removeAvatar(toolId: string): Promise<void> {
+    await apiClient.delete(`/api/v1/tools/${encodeURIComponent(toolId)}/avatar`)
   },
 
   /**

@@ -14,13 +14,21 @@ import type { TokenUsage } from '../types'
 
 export type AgentStatus = 'draft' | 'published' | 'archived'
 
+export interface CustomToolBinding {
+  tool_id: string
+  /** 绑定参数（sensitive 字段后端存 enc: 加密形态；提交明文由后端加密） */
+  user_args: Record<string, unknown>
+}
+
 export interface Agent {
   id: string
   name: string
   description: string
+  avatar: string
   welcome_message: string
   recommended_items: { label: string; prompt: string }[]
-  prompt_slots: Record<string, string>
+  recommended_groups: { title: string; items: { label: string; prompt: string }[] }[]
+  system_prompt: string
   /** Skill tool IDs (source=markdown) */
   skill_ids: string[]
   /** MCP connection IDs (tools loaded from remote MCP servers) */
@@ -29,11 +37,23 @@ export interface Agent {
   builtin_config: string[]
   workflow_ids: string[]
   knowledge_base_ids: string[]
+  /** 可委派子 Agent 池（chat 会话中 delegate_to_subagent 可委派的 published Agent） */
+  subagent_ids: string[]
+  /** 自定义工具绑定（openapi/code 官方工具，携带 user_args） */
+  custom_tools: CustomToolBinding[]
   default_model: string
+  /** Whether this Agent can be used by the realtime voice entry. */
+  voice_enabled: boolean
+  /** 允许该 agent 创建新 agent（能力门控） */
+  can_spawn_agents: boolean
   max_retry: number
   /** Session token budget (0 = use global DEFAULT_SESSION_MAX_TOKENS). */
   max_tokens: number
   status: AgentStatus
+  /** 配置版本号（draft 编辑不动，publish 合并草稿时 +1） */
+  version: number
+  /** 草稿层（仅 published agent）：未发布的修改，publish 时合并生效 */
+  draft: Partial<Omit<Agent, 'id' | 'status' | 'version' | 'created_at' | 'updated_at'>> | null
   created_at: string
   updated_at: string
 }
@@ -48,12 +68,16 @@ export interface AgentCreateInput {
 export interface AgentUpdateInput {
   name: string
   description?: string
+  /** 头像 URL 路径；空串=清除回默认 logo */
+  avatar?: string
   /** 终端用户首屏欢迎词（Markdown） */
   welcome_message?: string
   /** 终端用户首屏推荐问题/操作 */
   recommended_items?: { label: string; prompt: string }[]
-  /** 提示词卡槽内容 */
-  prompt_slots?: Record<string, string>
+  /** 终端用户首屏推荐项分类分组（与独立项共存） */
+  recommended_groups?: { title: string; items: { label: string; prompt: string }[] }[]
+  /** 完整系统提示词（整段自由文本） */
+  system_prompt?: string
   /** Skill tool IDs (source=markdown) */
   skill_ids?: string[]
   /** MCP connection IDs */
@@ -62,10 +86,17 @@ export interface AgentUpdateInput {
   builtin_config?: string[]
   workflow_ids?: string[]
   knowledge_base_ids?: string[]
+  /** 可委派子 Agent 池（仅 published 生效） */
+  subagent_ids?: string[]
   default_model?: string
+  /** Enable realtime voice conversations for this Agent. */
+  voice_enabled?: boolean
+  can_spawn_agents?: boolean
   max_retry?: number
   /** Session token budget (0 = use global default). */
   max_tokens?: number
+  /** 自定义工具绑定（openapi/code 官方；sensitive 明文由后端加密存储） */
+  custom_tools?: CustomToolBinding[]
 }
 
 /** Model config update payload — kept for backward compat type exports */
@@ -91,10 +122,19 @@ export interface AgentListResponse {
 
 /* ─── Execution types (invoke / stream) ─── */
 
+/** 思考强度档位：off 直答；low/medium/high 按厂商映射（与后端 Literal 一致） */
+export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high'
+
 export interface ExecutionRequest {
   input: string
   session_id?: string
   enable_thinking?: boolean
+  /** 思考强度档位（优先于 enable_thinking） */
+  thinking_level?: ThinkingLevel
+  /** 计划模式：只调研不执行（剥离副作用工具），propose_plan 提交计划审批 */
+  plan_mode?: boolean
+  /** 草稿预览：agent 有未发布草稿时以草稿内容执行（聊天测试场） */
+  preview_draft?: boolean
   file_paths?: string[]
   file_ids?: string[]
 }
@@ -158,11 +198,18 @@ export interface ToolCallEvent {
   type: 'tool_call'
   tool_name: string
   args: Record<string, unknown>
+  /** LLM-assigned call id — links this tool_call to its later tool_result.
+   *  Required for pairing parallel same-name calls (e.g. two kb_search). */
+  id: string
 }
 
 /** AI started generating a tool call (args not yet complete) */
 export interface ToolCallStartEvent {
   type: 'tool_call_start'
+  /** Tool name if already streamed in the first chunk (may be empty —
+   *  some models deliver the name in a later chunk; the subsequent
+   *  tool_call event always carries the full name). */
+  tool_name: string
 }
 
 /** Tool returned a result */
@@ -171,6 +218,9 @@ export interface ToolResultEvent {
   tool_name: string
   content: string
   status?: 'success' | 'error'
+  /** The LLM-assigned id linking this result to its tool_call. Empty for
+   *  results produced before this field existed (fall back to tool_name). */
+  tool_call_id: string
 }
 
 /** Incremental text delta streamed from the LLM */
@@ -179,10 +229,13 @@ export interface TextDeltaEvent {
   content: string
 }
 
-/** Complete text block from the AI — consolidated */
+/** Complete text block from the AI — consolidated.
+ *  final=true = 本次 LLM 响应无 tool_calls，该文本即最终回答（agent loop
+ *  结束）——前端据此精确收起过程卡。 */
 export interface TextEvent {
   type: 'text'
   content: string
+  final?: boolean
 }
 
 /** Error during execution */
@@ -199,17 +252,37 @@ export interface ErrorEvent {
  *  parity with the backend InterruptEvent. */
 export interface InterruptEvent {
   type: 'interrupt'
-  kind?: 'clarification' | 'workflow_confirmation'
+  kind?: 'clarification' | 'workflow_confirmation' | 'plan'
   // clarification fields (ask_clarification)
   question: string
   clarification_type: string
   context?: string | null
   options?: string[] | null
+  /** Structured form fields — when non-empty, host renders a multi-field form
+   *  instead of a single question card (each dict mirrors ClarificationField). */
+  fields?: Array<Record<string, unknown>> | null
   // workflow_confirmation fields (confirm_workflow)
   workflow_name?: string
   workflow_description?: string
   input_preview?: Record<string, unknown>
+  // plan fields (propose_plan) — 五段式计划全文，渲染计划审批卡
+  plan?: string
   interrupt_id: string
+}
+
+/** done 事件携带的权威终态条目（与后端 messages.timeline_entries 落库数据
+ *  同源同序）。字段与 client 端 TimelineEntry 语义一致。 */
+export interface DoneTimelineEntry {
+  type: string
+  content?: string
+  tool_name?: string
+  args?: Record<string, unknown>
+  /** tool_call entry 的唯一 id（AIMessage.tool_calls[i].id）。 */
+  id?: string
+  /** tool_result entry 对应的 tool_call id。 */
+  tool_call_id?: string
+  is_error?: boolean
+  status?: 'success' | 'error'
 }
 
 /** Execution finished */
@@ -219,6 +292,9 @@ export interface StreamDoneEvent {
   session_id: string
   /** Token usage for the completed run (backend includes this on the done event). */
   usage?: TokenUsage
+  /** 权威终态 timeline——前端据此整体替换流式累加结果，保证流结束瞬间
+   *  与刷新后加载的持久化消息一致；旧后端不带此字段。 */
+  timeline?: DoneTimelineEntry[]
 }
 
 /** Union of all SSE event types */
@@ -273,12 +349,36 @@ export const agentApi = {
 
   /**
    * Update an agent (full PUT).
-   * Published agents are immutable — returns 409 if agent is published.
+   * Published agents：写入草稿层（publish 时合并生效）；draft/archived：直写顶层。
    * PUT /api/v1/agents/{id}
    */
   async update(agentId: string, input: AgentUpdateInput): Promise<Agent> {
     const res = await apiClient.put<Agent>(`/api/v1/agents/${encodeURIComponent(agentId)}`, input)
     return res.data
+  },
+
+  /**
+   * 聊天中切换 Agent 默认模型（只动 default_model 单字段，published 也可换）。
+   * PUT /api/v1/agents/{id}/default-model
+   */
+  async updateDefaultModel(agentId: string, modelId: string): Promise<Agent> {
+    const res = await apiClient.put<Agent>(`/api/v1/agents/${encodeURIComponent(agentId)}/default-model`, { model_id: modelId })
+    return res.data
+  },
+
+  /**
+   * Upload an agent avatar image (already cropped to PNG client-side).
+   * POST /api/v1/agents/{id}/avatar — multipart 'file'. Returns the avatar URL.
+   */
+  async uploadAvatar(agentId: string, file: Blob): Promise<string> {
+    const form = new FormData()
+    form.append('file', file, 'avatar.png')
+    const res = await apiClient.post<{ avatar: string }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/avatar`,
+      form,
+      { headers: { 'Content-Type': 'multipart/form-data' } },
+    )
+    return res.data.avatar
   },
 
   /**
@@ -365,10 +465,10 @@ export const agentApi = {
    * streaming response bodies. Returns the raw Response so the caller
    * can read the body as a ReadableStream and parse SSE events.
    */
-  async stream(agentId: string, body: ExecutionRequest): Promise<Response> {
+  async stream(agentId: string, body: ExecutionRequest, signal?: AbortSignal): Promise<Response> {
     const url = `${ENV.API_BASE_URL}/api/v1/agents/${encodeURIComponent(agentId)}/stream`
 
-    return this._streamWithRetry(url, body)
+    return this._streamWithRetry(url, body, signal)
   },
 
   /**
@@ -379,10 +479,79 @@ export const agentApi = {
    */
   async resume(
     agentId: string,
-    body: { session_id: string; answer: string; enable_thinking?: boolean },
+    body: {
+      session_id: string
+      answer: string
+      enable_thinking?: boolean
+      /** 思考强度档位（优先于 enable_thinking） */
+      thinking_level?: ThinkingLevel
+      /** 恢复语义：true=继续计划模式（反馈保持只读）；批准用默认 false 解除只读 */
+      plan_mode?: boolean
+      /** 草稿预览（同 ExecutionRequest）：恢复轮与发起轮同源 */
+      preview_draft?: boolean
+    },
+    signal?: AbortSignal,
   ): Promise<Response> {
     const url = `${ENV.API_BASE_URL}/api/v1/agents/${encodeURIComponent(agentId)}/resume`
-    return this._streamWithRetry(url, body)
+    return this._streamWithRetry(url, body, signal)
+  },
+
+  /**
+   * Dismiss the pending clarification card (ask_clarification) without
+   * answering — for when the user doesn't want to fill the card and prefers
+   * to re-enter freely (plain text or files). The backend persists a
+   * synthetic tool_result so the card stays dismissed after refresh; the
+   * next message goes through the normal stream path (fresh turn — the
+   * suspended interrupt is dropped on new input).
+   * POST /api/v1/agents/{id}/interrupt/dismiss
+   */
+  async dismissInterrupt(agentId: string, sessionId: string): Promise<boolean> {
+    const res = await apiClient.post<{ dismissed: boolean }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/interrupt/dismiss`,
+      { session_id: sessionId },
+    )
+    return res.data.dismissed
+  },
+
+  /**
+   * 批准挂起的计划（propose_plan）——零 LLM 成本：服务端写 PLAN.md 进
+   * session workspace（执行期抗压缩事实源）+ 合成 tool_result 终止挂起。
+   * 执行由调用方随后的 kickoff 消息触发（普通 stream 新一轮）。
+   * plan 可为用户在卡片上编辑后的版本。
+   */
+  async approvePlan(
+    agentId: string,
+    sessionId: string,
+    plan: string,
+  ): Promise<{ approved: boolean; plan_file: string }> {
+    const res = await apiClient.post<{ approved: boolean; plan_file: string }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/plan/approve`,
+      { session_id: sessionId, plan },
+    )
+    return res.data
+  },
+
+  /**
+   * Stop the agent's latest in-flight streaming run (mid-stream abort).
+   *
+   * Server-side task.cancel() immediately interrupts the in-flight LLM call /
+   * tool execution; the partial reply is NOT persisted and the next message
+   * starts from a clean checkpoint. No request_id needed — the backend targets
+   * the caller's latest active run on this agent.
+   *
+   * Fire-and-forget: 409 (run already finished) and network errors are
+   * swallowed — the local abort is the user-visible path.
+   */
+  async stop(agentId: string): Promise<void> {
+    const url = `${ENV.API_BASE_URL}/api/v1/agents/${encodeURIComponent(agentId)}/stop`
+    try {
+      // 复用 _streamWithRetry 的 401 刷新重试：token 过期时先静默刷新再
+      // 重试，否则带过期 token 的 stop 401 会被静默吞掉、服务端运行
+      // 无法中止。body 传空对象（stop 无需 payload）。
+      await this._streamWithRetry(url, {})
+    } catch {
+      // 网络错误不打断本地停止流程
+    }
   },
 
   /**
@@ -392,7 +561,12 @@ export const agentApi = {
    * NOTE: standard Axios interceptors do NOT apply to fetch(), so this
    * method duplicates the minimal refresh logic seen in api-client.ts.
    */
-  async _streamWithRetry(url: string, body: Record<string, unknown>, _retried = false): Promise<Response> {
+  async _streamWithRetry(
+    url: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+    _retried = false,
+  ): Promise<Response> {
     const accessToken = useAuthStore.getState().accessToken
 
     const res = await fetch(url, {
@@ -402,6 +576,7 @@ export const agentApi = {
         ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
       },
       body: JSON.stringify(body),
+      signal,
     })
 
     // 401 + token expired → refresh once and retry
@@ -413,7 +588,7 @@ export const agentApi = {
         const newToken = await this._refreshToken()
         if (newToken) {
           useAuthStore.getState().setAccessToken(newToken)
-          return this._streamWithRetry(url, body, true)
+          return this._streamWithRetry(url, body, signal, true)
         }
         // Refresh failed → redirect to login
         useAuthStore.getState().clearAuth()

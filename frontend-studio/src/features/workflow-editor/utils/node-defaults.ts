@@ -3,7 +3,7 @@
  */
 import type { WorkflowNode, NextNodeRef } from '../../../services/workflows-api'
 
-/** 新节点的默认间距 */
+/** 新节点的默认间距（节点卡片紧凑宽度下保持视觉间隙） */
 const SPACING_X = 220
 const SPACING_Y = 100
 
@@ -20,6 +20,9 @@ const DEFAULT_CONFIGS: Record<string, Record<string, unknown>> = {
     input_prompt: '',
     temperature: 0.7,
     max_retry: 3,
+    timeout_ms: 300000,
+    insufficient_branch: null as string | null,
+    response_schema: null as { type: 'text' | 'object' | 'array'; fields?: unknown[] } | null,
     next_nodes: [] as NextNodeRef[],
   },
   tool: {
@@ -36,6 +39,13 @@ const DEFAULT_CONFIGS: Record<string, Record<string, unknown>> = {
     branches: [],
     join_strategy: 'all',
     scope: 'shared',
+  },
+  loop: {
+    body: [] as string[],
+    body_entry: '',
+    max_iterations: 5,
+    converge_expr: '',
+    next_nodes: [] as NextNodeRef[],
   },
   human: {
     title: '',

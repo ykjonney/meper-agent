@@ -38,6 +38,7 @@ import { DRAG_NODE_TYPE_KEY } from './WorkflowNodePalette'
 import { toXyflowNodes, type WorkflowNodeData, deriveXyflowEdgesFromNodes, syncEdgeChangesToNodes } from './utils/canvas-converters'
 import { generateNodeId, getDefaultNodeConfig } from './utils/node-defaults'
 import { NODE_TYPE_CONFIGS } from './utils/node-type-configs'
+import { toast } from '../../components/ui/toast'
 import type { WorkflowNode } from '../../services/workflows-api'
 
 /* ─── 内部组件：在 ReactFlow 内部监听节点选中事件 ── */
@@ -81,6 +82,7 @@ export interface WorkflowCanvasProps {
   workflowNodes: WorkflowNode[]
   selectedNodeId: string | null
   onNodesChange: (nodes: WorkflowNode[]) => void
+
   onSelectNode: (node: WorkflowNode | null) => void
   theme?: 'dark' | 'light'
 }
@@ -93,13 +95,54 @@ export default function WorkflowCanvas({
   theme = 'dark',
 }: WorkflowCanvasProps) {
   const rfInstance = useRef<ReactFlowInstance | null>(null)
+  const wrapperRef = useRef<HTMLDivElement | null>(null)
 
-  /* ─── xyflow nodes: 从 workflowNodes 同步 ─── */
-  const [xyflowNodes, setXyflowNodes] = useState<Node[]>(
-    () => toXyflowNodes(workflowNodes, selectedNodeId) as Node[],
+  /* ─── 循环体成员不在主画布渲染（循环是节点的内部实现，成员在循环节点
+     面板里管理）。注意：结构性变更（拖拽/连线/落点）必须基于全量
+     workflowNodes 重建——用渲染子集整体替换会把隐藏成员全部抹掉，
+     body 引用悬空后面板表现为"步骤列表丢失"。 ─── */
+  const memberIds = useMemo(() => {
+    const s = new Set<string>()
+    for (const n of workflowNodes) {
+      if (n.type !== 'loop') continue
+      for (const m of (((n.config as Record<string, unknown>).body as string[] | undefined) ?? [])) {
+        s.add(m)
+      }
+    }
+    return s
+  }, [workflowNodes])
+  const canvasNodes = useMemo(
+    () => workflowNodes.filter((n) => !memberIds.has(n.node_id)),
+    [workflowNodes, memberIds],
   )
 
-  // 同步外部 workflowNodes 到内部 xyflowNodes
+  /* ─── 画布容器尺寸变化 → 重新 fitView。配置面板开合/左侧 Palette 收展
+     都会改变画布宽度，React Flow 不会自动重排，节点会滑到面板容器下面
+     （面板是后绘制的 flex 兄弟节点，透明区域也吞点击）导致"点不中"。 ─── */
+  const prevWidthRef = useRef(0)
+  useEffect(() => {
+    const el = wrapperRef.current
+    if (!el) return
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 0
+      if (prevWidthRef.current && Math.abs(w - prevWidthRef.current) > 1) {
+        rfInstance.current?.fitView({ padding: 0.2, duration: 200 })
+      }
+      prevWidthRef.current = w
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  /* ─── xyflow nodes: 从 canvasNodes 同步（allNodes=全量集：loop 卡片
+      的步骤行解析需要被隐藏的体成员） ─── */
+  const [xyflowNodes, setXyflowNodes] = useState<Node[]>(
+    () => toXyflowNodes(canvasNodes, selectedNodeId, workflowNodes) as Node[],
+  )
+
+  // 同步外部节点到内部 xyflowNodes。hash 算全量集而非 canvasNodes：
+  // loop 卡片的步骤行（data.loopSteps）引用被隐藏的体成员，成员 config
+  // 变更（如步骤换绑 agent）也必须触发重同步，否则卡片步骤名滞留。
   const prevSyncHashRef = useRef('')
   useEffect(() => {
     const hash = workflowNodes
@@ -107,7 +150,7 @@ export default function WorkflowCanvas({
       .join('|')
     if (hash !== prevSyncHashRef.current) {
       prevSyncHashRef.current = hash
-      const newNodes = toXyflowNodes(workflowNodes, selectedNodeId) as Node[]
+      const newNodes = toXyflowNodes(canvasNodes, selectedNodeId, workflowNodes) as Node[]
       setXyflowNodes((prev) =>
         newNodes.map((nn) => {
           const existing = prev.find((p) => p.id === nn.id)
@@ -115,7 +158,7 @@ export default function WorkflowCanvas({
         }),
       )
     }
-  }, [workflowNodes, selectedNodeId])
+  }, [workflowNodes, canvasNodes, selectedNodeId])
 
   /* ─── 追踪选中的边（受控模式下 React Flow 不会回写 selected 属性） ─── */
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<Set<string>>(new Set())
@@ -134,23 +177,17 @@ export default function WorkflowCanvas({
     setSelectedEdgeIds(new Set())
   }, [onSelectNode])
 
-  /* ─── xyflow edges: 从 workflowNodes 的 config 推导，注入 selected 样式 ─── */
+  /* ─── xyflow edges: 从 canvasNodes 的 config 推导（隐藏成员的回边/进体边
+     端点不在渲染集，deriveXyflowEdgesFromNodes 自带悬空过滤）。
+     颜色/粗细全部由 index.css 的 react-flow 主题层按 className 控制
+     （默认 ink-faint / 选中 brand / 条件边 brand 虚线），明暗自适应。 ─── */
   const xyflowEdges = useMemo<Edge[]>(
     () =>
-      deriveXyflowEdgesFromNodes(workflowNodes).map((e) => {
-        const isSelected = selectedEdgeIds.has(e.id)
-        const isCondition = e.className?.includes('workflow-edge--condition')
-        return {
-          ...e,
-          selected: isSelected,
-          style: isSelected
-            ? { stroke: '#3B82F6', strokeWidth: 2.5 }
-            : isCondition
-              ? { stroke: '#8B5CF6', strokeWidth: 2 }
-              : { stroke: '#94A3B8', strokeWidth: 1.5 },
-        }
-      }),
-    [workflowNodes, selectedEdgeIds],
+      deriveXyflowEdgesFromNodes(canvasNodes).map((e) => ({
+        ...e,
+        selected: selectedEdgeIds.has(e.id),
+      })),
+    [canvasNodes, selectedEdgeIds],
   )
 
   /* ─── 内部节点位置变更（包括拖拽） ─── */
@@ -222,6 +259,13 @@ export default function WorkflowCanvas({
       const type = e.dataTransfer.getData(DRAG_NODE_TYPE_KEY)
       if (!type || !NODE_TYPE_CONFIGS[type]) return
 
+      // start 节点只能有一个（唯一入口）——已有 start 时拒绝再拖入，
+      // 与校验器 MULTIPLE_START_NODES(ERROR) 对齐。
+      if (type === 'start' && workflowNodes.some((n) => n.type === 'start')) {
+        toast.warning('start 节点只能有一个')
+        return
+      }
+
       const instance = rfInstance.current
       if (!instance) return
 
@@ -238,8 +282,7 @@ export default function WorkflowCanvas({
         position: { x: Math.round(position.x), y: Math.round(position.y) },
       }
 
-      const updatedNodes = [...workflowNodes, newNode]
-      onWorkflowNodesChange(updatedNodes)
+      onWorkflowNodesChange([...workflowNodes, newNode])
       onSelectNode(newNode)
     },
     [workflowNodes, onWorkflowNodesChange, onSelectNode],
@@ -293,7 +336,7 @@ export default function WorkflowCanvas({
   }, [selectedEdgeIds, workflowNodes, xyflowEdges, onWorkflowNodesChange])
 
   return (
-    <div className="w-full h-full">
+    <div className="w-full h-full" ref={wrapperRef}>
       <ReactFlow
         nodes={xyflowNodes}
         edges={xyflowEdges}
@@ -318,24 +361,21 @@ export default function WorkflowCanvas({
         multiSelectionKeyCode={null}
       >
         <SelectionHandler workflowNodes={workflowNodes} onSelectNode={onSelectNode} />
-        <Controls
-          showInteractive={false}
-          className={`!rounded-lg !border !shadow-sm ${theme === 'dark' ? '!border-[#27272a] !bg-[#18181b]' : '!border-gray-200 !bg-white'}`}
-        />
+        {/* 控件/小地图外观由 index.css react-flow 主题层接管（语义 token 明暗自适应） */}
+        <Controls showInteractive={false} />
         <MiniMap
           nodeColor={(n) => {
             const meta = (n.data as unknown as WorkflowNodeData)
-            return meta?.typeColor ?? '#94A3B8'
+            return meta?.typeColor ?? 'var(--color-ink-faint)'
           }}
-          maskColor={theme === 'dark' ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0.08)'}
-          className={`!rounded-lg !border ${theme === 'dark' ? '!border-[#27272a] !bg-[#121214]' : '!border-gray-200 !bg-white'}`}
+          maskColor="transparent" /* 遮罩改由 index.css .react-flow__minimap-mask token 化 */
           style={{ width: 150, height: 100 }}
         />
         <Background
           variant={BackgroundVariant.Dots}
           gap={20}
           size={1}
-          color={theme === 'dark' ? '#27272a' : '#E2E8F0'}
+          color="var(--color-line-strong)"
         />
       </ReactFlow>
     </div>

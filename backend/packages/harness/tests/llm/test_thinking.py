@@ -35,12 +35,51 @@ def test_thinking_anthropic_enables_with_budget() -> None:
     assert "max_tokens" in out
 
 
-def test_thinking_anthropic_max_tokens_too_low_skips() -> None:
-    """max_tokens <= budget must skip thinking (Anthropic constraint)."""
+def test_thinking_anthropic_max_tokens_too_small_disables() -> None:
+    """max_tokens below the floor (no room for budget + answer) must
+    explicitly disable thinking — otherwise gateways that default thinking
+    on emit reasoning twice (thinking block + "思考过程" in text)."""
     out = build_thinking_kwargs(
         "claude-sonnet-4", "anthropic", enable_thinking=True, max_tokens=100
     )
-    assert out == {}
+    assert out == {"thinking": {"type": "disabled"}}
+
+
+def test_thinking_anthropic_budget_adapts_to_max_tokens() -> None:
+    """max_tokens above the floor but below the default budget: the budget
+    adapts to half the window instead of dropping thinking entirely."""
+    out = build_thinking_kwargs(
+        "claude-sonnet-4", "anthropic", enable_thinking=True, max_tokens=4096
+    )
+    assert out["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+
+
+def test_thinking_anthropic_budget_override_applies() -> None:
+    """Configured thinking_budget (model doc default_params) overrides 5000."""
+    out = build_thinking_kwargs(
+        "claude-sonnet-4", "anthropic", enable_thinking=True, thinking_budget=16000
+    )
+    assert out["thinking"] == {"type": "enabled", "budget_tokens": 16000}
+
+
+def test_thinking_anthropic_budget_clamped_to_api_floor() -> None:
+    """Anthropic requires budget_tokens >= 1024; smaller values are clamped."""
+    out = build_thinking_kwargs(
+        "claude-sonnet-4", "anthropic", enable_thinking=True, thinking_budget=100
+    )
+    assert out["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+
+
+def test_thinking_anthropic_budget_override_shrinks_to_half_window() -> None:
+    """Override still respects budget <= max_tokens // 2 (answer room)."""
+    out = build_thinking_kwargs(
+        "claude-sonnet-4",
+        "anthropic",
+        enable_thinking=True,
+        max_tokens=8192,
+        thinking_budget=16000,
+    )
+    assert out["thinking"] == {"type": "enabled", "budget_tokens": 4096}
 
 
 def test_thinking_openai_oseries_enables_reasoning_effort() -> None:
@@ -52,6 +91,24 @@ def test_thinking_openai_oseries_enables_reasoning_effort() -> None:
 def test_thinking_openai_non_oseries_silently_degrades() -> None:
     out = build_thinking_kwargs("gpt-4o", "openai", enable_thinking=True)
     assert out == {}
+
+
+def test_thinking_qwen_enables_via_enable_thinking() -> None:
+    """Qwen(DashScope/vLLM 兼容端点)用 enable_thinking 布尔开关——
+    此前 openai 路径只认 o 系前缀,Qwen 思考开关根本没传给模型。"""
+    out = build_thinking_kwargs("qwen3.8-vl-plus", "openai", enable_thinking=True)
+    assert out == {"extra_body": {"enable_thinking": True}}
+    # 关闭:开源 Qwen3 默认开思考,必须显式传 False
+    out_off = build_thinking_kwargs("qwen3.8-vl-plus", "openai", enable_thinking=False)
+    assert out_off == {"extra_body": {"enable_thinking": False}}
+
+
+def test_thinking_glm_enables_via_thinking_object() -> None:
+    """GLM 开启:与禁用对称的 thinking 对象(此前开启分支返回空)。"""
+    out = build_thinking_kwargs("glm-4.5", "openai", enable_thinking=True)
+    assert out == {"extra_body": {"thinking": {"type": "enabled"}}}
+    out_off = build_thinking_kwargs("glm-4.5", "openai", enable_thinking=False)
+    assert out_off == {"extra_body": {"thinking": {"type": "disabled"}}}
 
 
 def test_thinking_unknown_provider_silently_degrades() -> None:
@@ -68,6 +125,8 @@ def test_supports_thinking_matrix() -> None:
     assert supports_thinking("claude-x", "anthropic") is True
     assert supports_thinking("o3-mini", "openai") is True
     assert supports_thinking("gpt-4o", "openai") is False
+    assert supports_thinking("qwen3.8-vl-plus", "openai") is True
+    assert supports_thinking("glm-4.5", "openai") is True
     assert supports_thinking("x", "unknown") is False
 
 

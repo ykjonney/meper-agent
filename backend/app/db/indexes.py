@@ -28,7 +28,8 @@ async def create_indexes() -> None:
         "model_id", unique=True, name="idx_models_model_id"
     )
     await db.models.create_index("status", name="idx_models_status")
-    logger.info("Created indexes: idx_models_model_id, idx_models_status")
+    await db.models.create_index("task_type", name="idx_models_task_type")
+    logger.info("Created indexes: idx_models_model_id, idx_models_status, idx_models_task_type")
 
     # Tools collection (Story 5.1 — Skill data model)
     await db.tools.create_index("name", unique=True, name="idx_tools_name")
@@ -41,7 +42,15 @@ async def create_indexes() -> None:
     # name is NOT unique — KB uses _id (kb_ prefix) as the directory name, not name.
     await db.knowledge_bases.create_index("status", name="idx_kb_status")
     await db.knowledge_bases.create_index("owner_user_id", name="idx_kb_owner")
-    logger.info("Created indexes: idx_kb_status, idx_kb_owner")
+    await db.knowledge_bases.create_index("type", name="idx_kb_type")
+    logger.info("Created indexes: idx_kb_status, idx_kb_owner, idx_kb_type")
+
+    # Knowledge Documents collection (vector KB per-document metadata).
+    await db.knowledge_documents.create_index(
+        "knowledge_base_id", name="idx_kb_docs_kb_id"
+    )
+    await db.knowledge_documents.create_index("parse_status", name="idx_kb_docs_status")
+    logger.info("Created indexes: idx_kb_docs_kb_id, idx_kb_docs_status")
 
     # MCP connections collection (Story 5.3 — MCP connection management)
     await db.mcp_connections.create_index("name", unique=True, name="idx_mcp_conn_name")
@@ -109,6 +118,91 @@ async def create_indexes() -> None:
         [("status", 1), ("created_at", 1)], name="idx_inbound_logs_status_time"
     )
     logger.info("Created indexes: idx_channel_configs_owner, idx_channel_configs_agent, idx_channel_configs_provider_name, uq_inbound_logs_channel_msg, idx_inbound_logs_status_time")
+
+    # Tasks collection (workflow run instances)
+    # Main query path: per-user listing (data isolation on created_by),
+    # newest first — mirrors idx_file_refs_owner_created.
+    await db.tasks.create_index(
+        [("created_by", 1), ("created_at", -1)],
+        name="idx_tasks_owner_created",
+    )
+    # Trigger-derived tasks: inflight idempotency guard in scheduled_workflow
+    # ({trigger_id, source, status}) + the tasks?trigger_id= listing. Sparse —
+    # only trigger-sourced tasks carry the field.
+    await db.tasks.create_index(
+        [("trigger_id", 1), ("created_at", -1)],
+        name="idx_tasks_trigger_created",
+        sparse=True,
+    )
+    logger.info("Created indexes: idx_tasks_owner_created, idx_tasks_trigger_created")
+
+    # ── User skills & memory (v6 用户级技能与记忆) ──
+    await db.user_skills.create_index(
+        [("owner_user_id", 1), ("name", 1)],
+        name="uq_user_skills_owner_name",
+        unique=True,
+    )
+    await db.user_skills.create_index("status", name="idx_user_skills_status")
+    await db.user_skill_bindings.create_index(
+        [("user_id", 1), ("skill_id", 1)],
+        name="uq_user_skill_bindings",
+        unique=True,
+    )
+    await db.user_profiles.create_index(
+        "user_id", name="uq_user_profiles_user", unique=True,
+    )
+    await db.skill_logs.create_index(
+        [("user_id", 1), ("created_at", -1)], name="idx_skill_logs_user_time",
+    )
+    await db.skill_logs.create_index(
+        [("kind", 1), ("name", 1)], name="idx_skill_logs_kind_name",
+    )
+    # 轮次查询（消息级反馈按 request_id 取本轮技能，§8.2 v2）
+    await db.skill_logs.create_index(
+        [("user_id", 1), ("session_id", 1), ("request_id", 1), ("kind", 1)],
+        name="idx_skill_logs_round",
+    )
+    # 消息级反馈：一轮一票的事实源键必须唯一（并发改票双写的最后防线）
+    await db.message_feedback.create_index(
+        [("user_id", 1), ("session_id", 1), ("request_id", 1)],
+        name="uq_message_feedback_round",
+        unique=True,
+    )
+    await db.user_skills.create_index(
+        [("status", 1), ("stats.up", -1)],
+        name="idx_user_skills_marketplace",
+    )
+    logger.info(
+        "Created indexes: uq_user_skills_owner_name, idx_user_skills_status, "
+        "uq_user_skill_bindings, uq_user_profiles_user, idx_skill_logs_*, "
+        "idx_user_skills_marketplace, "
+        "idx_skill_logs_round, uq_message_feedback_round"
+    )
+
+    # 用户工具（工具市场）
+    await _create_user_tool_indexes(db)
+
+
+async def _create_user_tool_indexes(db) -> None:
+    """组织工具库索引——组织内名称唯一 + 目录排序 + 投票唯一键。"""
+    # 名称唯一按归一化键判定（send-email/send_email/SendEmail 同名）；
+    # sparse 兼容未回填 name_key 的存量文档，应用层校验为第一道防线。
+    await db.user_tools.drop_index("uq_user_tools_name")
+    await db.user_tools.create_index(
+        "name_key", name="uq_user_tools_name_key", unique=True, sparse=True
+    )
+    await db.user_tools.create_index(
+        [("status", 1), ("stats.up", -1)],
+        name="idx_user_tools_marketplace",
+    )
+    await db.tool_votes.create_index(
+        [("user_id", 1), ("tool_id", 1)],
+        name="uq_tool_votes",
+        unique=True,
+    )
+    logger.info(
+        "Created indexes: uq_user_tools_name_key, idx_user_tools_marketplace, uq_tool_votes"
+    )
 
 
 if __name__ == "__main__":

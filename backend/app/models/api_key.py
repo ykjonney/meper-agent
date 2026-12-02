@@ -52,15 +52,9 @@ class ApiKey(BaseModel):
     bindings: ApiKeyBindings = Field(default_factory=ApiKeyBindings)
     rate_limit: int = Field(default=60, ge=1, le=10000)
     status: ApiKeyStatus = Field(default=ApiKeyStatus.ACTIVE)
+    introspect_url: str | None = Field(default=None, description="接入方 token introspection 端点（RFC 7662）")
+    app_id: str = Field(default="", description="绑定的应用 ID（接入方系统 = 应用，身份 sub 的命名空间）")
     expires_at: str | None = Field(default=None)
     last_used_at: str | None = Field(default=None)
-    user_info_url: str = Field(
-        default="",
-        max_length=500,
-        description=(
-            "接入方 introspection 端点 URL。"
-            "空=兼容模式(visitor_id);有值=回调验证模式(X-User-Token)"
-        ),
-    )
     created_at: str = Field(default_factory=lambda: utc_now().isoformat())
     updated_at: str = Field(default_factory=lambda: utc_now().isoformat())

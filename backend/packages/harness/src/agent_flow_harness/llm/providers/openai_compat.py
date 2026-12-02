@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
 
 from agent_flow_harness.llm.thinking import (
@@ -32,16 +34,51 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-_KNOWN_PROVIDERS: dict[str, type] = {
-    "openai": ChatOpenAI,
-    "anthropic": ChatAnthropic,
-}
+
+class ReasoningChatOpenAI(ChatOpenAI):
+    """ChatOpenAI + 第三方兼容端点的思考增量透传。
+
+    标准 ``ChatOpenAI`` 只认官方 OpenAI 规范——``_convert_delta_to_message_chunk``
+    只提取 ``content`` / ``tool_calls`` / ``function_call``,delta 里的非标准
+    思考字段(``reasoning_content``,Qwen/DeepSeek/vLLM 等端点使用)被**直接
+    丢弃**,永远到不了 ``additional_kwargs``。指向这类 base_url 时表现为
+    "思考开关已传但全程无思考增量"。本子类把丢失的字段补回
+    ``additional_kwargs``;流式 merge 对字符串字段自动拼接,故每个 chunk
+    只放本片增量即可,on_chat_model_end 的最终消息自然是完整思考。
+    """
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict[str, Any],
+        default_chunk_class: type,
+        base_generation_info: dict[str, Any] | None,
+    ) -> ChatGenerationChunk | None:
+        generation = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if generation is None:
+            return None
+        choices = (
+            chunk.get("choices", [])
+            or chunk.get("chunk", {}).get("choices", [])
+        )
+        if not choices or choices[0].get("delta") is None:
+            return generation
+        delta = choices[0]["delta"] or {}
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            msg = generation.message
+            if isinstance(msg, AIMessageChunk):
+                msg.additional_kwargs["reasoning_content"] = reasoning
+        return generation
 
 
 def build_client_from_doc(
     doc: dict[str, Any],
     agent_config: dict[str, Any] | None = None,
     enable_thinking: bool = False,
+    max_retries: int | None = None,
+    thinking_level: str = "",
 ) -> ChatOpenAI | ChatAnthropic:
     """Build a chat model from a model-table document shape.
 
@@ -50,7 +87,11 @@ def build_client_from_doc(
             ``model_id``, ``compatibility_type``, ``auth_type``,
             ``auth_header_format`` and ``default_params``.
         agent_config: Optional overrides (e.g. ``temperature``).
-        enable_thinking: Enable native reasoning if supported.
+        enable_thinking: Enable native reasoning if supported (legacy boolean;
+            ignored when ``thinking_level`` is given).
+        max_retries: SDK 级瞬态重试次数(网络抖动/5xx/限流,由 provider SDK
+            原生执行,回调链完整)。None = 用 SDK 默认。
+        thinking_level: 用户思考档位 ``off/low/medium/high``；空 = 旧布尔。
 
     Returns:
         A configured :class:`ChatOpenAI` / :class:`ChatAnthropic`.
@@ -66,6 +107,10 @@ def build_client_from_doc(
     overrides = agent_config or {}
     temperature = overrides.get("temperature", model_defaults.get("temperature", 0.7))
     max_tokens = model_defaults.get("max_tokens")
+    # Anthropic 思考预算可按模型配置（default_params.thinking_budget），
+    # 缺省/非法时由 thinking 模块兜底默认值。
+    raw_budget = model_defaults.get("thinking_budget")
+    thinking_budget = int(raw_budget) if raw_budget else None
 
     common_kwargs: dict[str, Any] = {
         "model": model_id,
@@ -73,14 +118,19 @@ def build_client_from_doc(
     }
     if max_tokens is not None:
         common_kwargs["max_tokens"] = int(max_tokens)
+    if max_retries is not None:
+        common_kwargs["max_retries"] = int(max_retries)
 
     auth_kwargs = build_auth_kwargs(auth_type, api_key, auth_header_format)
     thinking_kwargs = build_thinking_kwargs(
-        model_id, compatibility, enable_thinking, max_tokens
+        model_id, compatibility, enable_thinking, max_tokens, thinking_budget,
+        thinking_level=thinking_level,
     )
 
     if compatibility == "openai":
-        return ChatOpenAI(
+        # ReasoningChatOpenAI:透传第三方端点(Qwen/DeepSeek/vLLM)delta 里的
+        # reasoning_content——标准 ChatOpenAI 会丢弃该字段。
+        return ReasoningChatOpenAI(
             **common_kwargs, base_url=base_url,
             stream_usage=True,
             **auth_kwargs, **thinking_kwargs,
@@ -95,6 +145,8 @@ def build_client_from_env(
     model_name: str,
     agent_config: dict[str, Any] | None = None,
     enable_thinking: bool = False,
+    max_retries: int | None = None,
+    thinking_level: str = "",
 ) -> ChatOpenAI | ChatAnthropic:
     """Legacy env-var fallback: build a chat model from a plain model name.
 
@@ -105,18 +157,19 @@ def build_client_from_env(
     temperature = float(overrides.get("temperature", 0.7))
     provider = detect_provider(model_name)
 
-    cls = _KNOWN_PROVIDERS.get(provider)
-    if cls is None:
-        msg = f"Unsupported LLM provider for model '{model_name}'"
-        raise ValueError(msg)
+    # openai 路径统一用 ReasoningChatOpenAI(思考增量透传,见类 docstring)。
+    cls: type = ReasoningChatOpenAI if provider == "openai" else ChatAnthropic
 
     thinking_kwargs = build_thinking_kwargs(
-        model_name, provider, enable_thinking, max_tokens=None
+        model_name, provider, enable_thinking, max_tokens=None,
+        thinking_level=thinking_level,
     )
 
     extra_kwargs: dict[str, Any] = {}
-    if cls is ChatOpenAI:
+    if cls is ReasoningChatOpenAI:
         extra_kwargs["stream_usage"] = True
+    if max_retries is not None:
+        extra_kwargs["max_retries"] = int(max_retries)
 
     return cast(
         "ChatOpenAI | ChatAnthropic",

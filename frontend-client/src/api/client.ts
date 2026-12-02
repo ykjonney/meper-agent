@@ -32,6 +32,27 @@ export function getUserToken(): string | null {
   return userToken
 }
 
+/** apikey 模式下调 /ext/userinfo 获取终端用户名（供 sidebar 显示）。 */
+export async function fetchUserInfo(): Promise<string> {
+  if (AUTH_MODE !== 'apikey') return ''
+  const resp = await fetch(apiUrl('/v1/ext/userinfo'), {
+    method: 'GET',
+    headers: {
+      'Authorization': `Bearer ${effectiveApiKey()}`,
+      'X-User-Token': getUserToken() || '',
+    },
+  })
+  if (!resp.ok) return ''
+  const data = await resp.json() as { name?: string }
+  return data.name || '用户'
+}
+
+/** apikey 模式 401 时的错误码回调（由 main.tsx 注册，写入 auth store）。 */
+let onAuthError: ((code: string) => void) | null = null
+export function setAuthErrorHandler(handler: ((code: string) => void) | null) {
+  onAuthError = handler
+}
+
 let refreshPromise: Promise<string | null> | null = null
 
 export class ApiError extends Error {
@@ -130,14 +151,17 @@ async function refreshAccessToken(): Promise<string | null> {
   return refreshPromise
 }
 
-export async function ensureAccessToken(): Promise<string | null> {
+export async function ensureAccessToken(force = false): Promise<string | null> {
   if (AUTH_MODE === 'apikey') return null
-  return useAuthStore.getState().accessToken ?? refreshAccessToken()
+  if (!force) {
+    const current = useAuthStore.getState().accessToken
+    if (current) return current
+  }
+  return refreshAccessToken()
 }
 
 /** apikey 模式：附加 API Key +（若有）用户 token（X-User-Token header）。
- * 访客 ID（visitor_id）由调用方按后端约定放进 query 或 body。
- * 后端按 API Key 的 user_info_url 自动选用 legacy(visitor_id) / callback(user_token)。 */
+ * 应用上下文（app_id）绑定在 ApiKey 上，后端自动解析，client 无需传递。 */
 export function applyApiKeyHeaders(headers: Headers): void {
   headers.set('Authorization', `Bearer ${effectiveApiKey()}`)
   const token = getUserToken()
@@ -164,6 +188,17 @@ export async function apiRequest<T>(
     const nextToken = await refreshAccessToken()
     if (nextToken) return apiRequest<T>(path, init, false)
   }
+  // apikey 模式收到 401 → 通过回调通知上层 + 通知 widget
+  if (response.status === 401 && AUTH_MODE === 'apikey') {
+    const err = await readError(response)
+    // 通过注册的回调通知上层（main.tsx 会把错误码写入 auth store）
+    if (onAuthError) onAuthError(err.code ?? 'EXT_USER_TOKEN_INVALID')
+    // 同时通知 widget（父页）清 cookie
+    if (inIframe()) {
+      try { window.parent.postMessage({ type: 'agentflow:token_invalid' }, '*') } catch { /* ignore */ }
+    }
+    throw err
+  }
   if (!response.ok) throw await readError(response)
   if (response.status === 204) return undefined as T
   const contentType = response.headers.get('content-type') ?? ''
@@ -184,11 +219,16 @@ export function inIframe(): boolean {
 let resolveEmbedReady: (() => void) | null = null
 
 /** 父页（chat-widget.js）经 postMessage 注入嵌入配置时调用。
- * apiKey 必填；userToken 可选（callback 模式）。 */
+ * apiKey 必填；userToken 可选。 */
 export function applyEmbedConfig(apiKey: string, userToken?: string | null): void {
   if (apiKey) setEmbedApiKey(apiKey)
   setAuthMode('apikey')
-  if (userToken) setUserToken(userToken)
+  if (userToken) {
+    setUserToken(userToken)
+    // 新 token 注入 → 清旧错误态（如退出/过期后停留的错误页），
+    // 让 canEnterApp = hasUserToken && !authError 重新放行
+    useAuthStore.getState().setAuthError(null)
+  }
   if (resolveEmbedReady) {
     const resolve = resolveEmbedReady
     resolveEmbedReady = null
@@ -197,12 +237,13 @@ export function applyEmbedConfig(apiKey: string, userToken?: string | null): voi
 }
 
 export async function bootstrapAuth(): Promise<void> {
-  // iframe 嵌入：等父页注入 API Key（data-api-key），优先于 build 内置。
+  // iframe 嵌入：等父页注入 API Key + userToken（即使 build 时配了 API Key，
+  // userToken 也需要 widget 从 cookie 读取后注入）。
   if (inIframe()) {
     await new Promise<void>((resolve) => {
       resolveEmbedReady = resolve
       window.parent.postMessage({ type: 'agentflow:request_config' }, '*')
-      // 超时降级：未收到则按 build key / jwt 继续
+      // 超时降级：未收到则按 build key / 已有状态继续
       window.setTimeout(() => {
         if (resolveEmbedReady) {
           resolveEmbedReady = null

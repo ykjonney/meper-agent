@@ -1,8 +1,12 @@
 """Model API endpoints — CRUD operations for LLM model management."""
 from fastapi import APIRouter, Depends, Query
 
-from app.core.security import get_current_user, require_any_role
-from app.models.model import AuthType, CompatibilityType, ModelStatus
+from app.core.security import (
+    get_current_user,
+    require_any_role,
+    require_permission,
+)
+from app.models.model import AuthType, CompatibilityType, ModelStatus, ModelTaskType
 from app.schemas.model import (
     ModelCreate,
     ModelListResponse,
@@ -33,6 +37,7 @@ def _doc_to_response(doc: dict) -> ModelResponse:
         auth_header_format=doc.get("auth_header_format", "Bearer {key}"),
         default_params=doc.get("default_params", {}),
         status=ModelStatus(doc["status"]),
+        task_type=ModelTaskType(doc.get("task_type", "chat")),
         last_test_success=doc.get("last_test_success"),  # None for legacy docs
         last_test_at=doc.get("last_test_at", ""),
         provider_tag=doc.get("provider_tag", ""),
@@ -47,7 +52,7 @@ def _doc_to_response(doc: dict) -> ModelResponse:
     response_model=ModelListResponse,
     summary="List all Models",
     responses={
-        403: {"description": "Forbidden — viewer+ role required"},
+        403: {"description": "Forbidden — model:read permission required"},
     },
 )
 async def list_models(
@@ -55,7 +60,8 @@ async def list_models(
     page_size: int = Query(20, ge=1, le=200, description="Items per page"),
     status: ModelStatus | None = Query(None, description="Filter by status"),
     provider_tag: str | None = Query(None, description="Filter by provider tag"),
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    task_type: ModelTaskType | None = Query(None, description="Filter by model purpose (chat/embedding/rerank)"),
+    _: UserResponse = Depends(require_permission("model:read")),
 ) -> ModelListResponse:
     """List all Models with pagination and optional filtering."""
     items, total = await ModelService.list_models(
@@ -63,6 +69,7 @@ async def list_models(
         page_size=page_size,
         status=status.value if status else None,
         provider_tag=provider_tag,
+        task_type=task_type.value if task_type else None,
     )
 
     models = [_doc_to_response(doc) for doc in items]
@@ -75,14 +82,14 @@ async def list_models(
     status_code=201,
     summary="Create a new Model",
     responses={
-        403: {"description": "Forbidden — admin role required"},
+        403: {"description": "Forbidden — model:write permission required"},
         409: {"description": "Model ID conflict"},
         422: {"description": "Validation error"},
     },
 )
 async def create_model(
     body: ModelCreate,
-    _: UserResponse = Depends(require_any_role("admin")),
+    _: UserResponse = Depends(require_permission("model:write")),
 ) -> ModelResponse:
     """Create a new LLM model configuration."""
     doc = await ModelService.create_model(
@@ -95,6 +102,7 @@ async def create_model(
         auth_header_format=body.auth_header_format,
         default_params=body.default_params,
         provider_tag=body.provider_tag,
+        task_type=body.task_type.value,
     )
     return _doc_to_response(doc)
 
@@ -104,13 +112,13 @@ async def create_model(
     response_model=ModelResponse,
     summary="Get Model details",
     responses={
-        403: {"description": "Forbidden — viewer+ role required"},
+        403: {"description": "Forbidden — model:read permission required"},
         404: {"description": "Model not found"},
     },
 )
 async def get_model(
     model_id: str,
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    _: UserResponse = Depends(require_permission("model:read")),
 ) -> ModelResponse:
     """Get a Model by its ID."""
     from app.core.errors import NotFoundError
@@ -130,12 +138,15 @@ async def get_model(
     response_model=ModelTestResponse,
     summary="Test Model connectivity",
     responses={
-        403: {"description": "Forbidden — admin/developer role required"},
+        403: {"description": "Forbidden — admin or developer role required"},
         404: {"description": "Model not found or key decryption failed"},
     },
 )
 async def test_model(
     model_id: str,
+    # 真实探针请求消耗供应商 API 配额，属管理操作而非只读浏览；无单一权限点
+    # 精确对应 {admin, developer}（developer 无 model:write），故沿用迁移前的
+    # 角色白名单，是权限驱动机制的刻意例外。
     _: UserResponse = Depends(require_any_role("admin", "developer")),
 ) -> ModelTestResponse:
     """Send a minimal probe request to validate model connectivity.
@@ -153,7 +164,7 @@ async def test_model(
     response_model=ModelResponse,
     summary="Update a Model",
     responses={
-        403: {"description": "Forbidden — admin role required"},
+        403: {"description": "Forbidden — model:write permission required"},
         404: {"description": "Model not found"},
         409: {"description": "Model ID conflict"},
         422: {"description": "Validation error"},
@@ -162,7 +173,7 @@ async def test_model(
 async def update_model(
     model_id: str,
     body: ModelUpdate,
-    _: UserResponse = Depends(require_any_role("admin")),
+    _: UserResponse = Depends(require_permission("model:write")),
 ) -> ModelResponse:
     """Update a Model's configuration. Auto-increments version."""
     from app.core.errors import NotFoundError
@@ -178,6 +189,7 @@ async def update_model(
         auth_header_format=body.auth_header_format,
         default_params=body.default_params,
         provider_tag=body.provider_tag,
+        task_type=body.task_type.value,
     )
     if doc is None:
         raise NotFoundError(
@@ -193,14 +205,14 @@ async def update_model(
     status_code=204,
     summary="Delete a Model",
     responses={
-        403: {"description": "Forbidden — admin role required"},
+        403: {"description": "Forbidden — model:write permission required"},
         404: {"description": "Model not found"},
         409: {"description": "Model is referenced by one or more Agents"},
     },
 )
 async def delete_model(
     model_id: str,
-    _: UserResponse = Depends(require_any_role("admin")),
+    _: UserResponse = Depends(require_permission("model:write")),
 ) -> None:
     """Delete a Model by ID. Checks for Agent references."""
     from app.core.errors import NotFoundError

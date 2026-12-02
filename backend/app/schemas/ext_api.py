@@ -1,9 +1,12 @@
 """External API schemas — public-facing responses for API Key consumers."""
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from datetime import datetime
 
-from app.models.agent import RecommendedItem
+from pydantic import BaseModel, Field, model_validator
+
+from app.models.agent import RecommendedGroup, RecommendedItem
+from app.schemas.file_library import FileRefResponse
 
 
 class ExtAgentCapabilities(BaseModel):
@@ -26,6 +29,12 @@ class ExtAgentResponse(BaseModel):
     recommended_items: list[RecommendedItem] = Field(
         default_factory=list, description="终端用户首屏推荐问题/操作快捷项"
     )
+    recommended_groups: list[RecommendedGroup] = Field(
+        default_factory=list, description="终端用户首屏推荐项分类分组（与独立项共存）"
+    )
+    voice_enabled: bool = Field(
+        default=False, description="该 Agent 是否开启实时语音对话"
+    )
 
 
 class ExtAgentListResponse(BaseModel):
@@ -40,23 +49,29 @@ class ExtAgentListResponse(BaseModel):
 class ExtInvokeRequest(BaseModel):
     """Request body for external Agent invocation."""
 
+    # message 允许为空——"仅附件"轮次(与内部 ExecutionRequest 语义一致)。
     message: str = Field(
         ...,
-        min_length=1,
         max_length=50000,
-        description="发送给 Agent 的消息",
+        description="发送给 Agent 的消息；仅附件轮次可为空",
+    )
+    display_text: str | None = Field(
+        default=None,
+        max_length=500,
+        description="展示文案（快捷指令 label）。Agent 收到的仍是 message；"
+        "气泡/历史/会话标题优先展示该字段",
     )
     session_id: str | None = Field(
         default=None,
         description="会话 ID（不传则自动创建新会话）",
     )
-    visitor_id: str | None = Field(
-        default=None,
-        description="前端生成的访客 ID，用于会话隔离",
-    )
     enable_thinking: bool = Field(
         default=False,
         description="启用 LLM 原生推理（与内部 /v1/agents/*/stream 一致）",
+    )
+    thinking_level: str | None = Field(
+        default=None,
+        description="思考档位（off/low/medium/high）；提供时优先于 enable_thinking",
     )
     file_paths: list[str] | None = Field(
         default=None,
@@ -66,6 +81,12 @@ class ExtInvokeRequest(BaseModel):
         default=None,
         description="本次上传文件 ID 列表",
     )
+
+    @model_validator(mode="after")
+    def _require_message_or_files(self) -> ExtInvokeRequest:
+        if not self.message.strip() and not self.file_ids and not self.file_paths:
+            raise ValueError("message 与 file_ids/file_paths 至少提供其一（仅附件轮次 message 可为空）")
+        return self
 
 
 class ExtInvokeResponse(BaseModel):
@@ -92,10 +113,20 @@ class ExtResumeRequest(BaseModel):
         default=False,
         description="启用 LLM 推理模式（与内部 /v1/agents/*/resume 一致）",
     )
-    visitor_id: str | None = Field(
+    thinking_level: str | None = Field(
         default=None,
-        description="前端生成的访客 ID，用于会话隔离",
+        description="思考档位（off/low/medium/high）；提供时优先于 enable_thinking",
     )
+
+
+class ExtDismissRequest(BaseModel):
+    """Request body for dismissing a pending clarification card.
+
+    关闭待答的 ask_clarification 卡片而不作答：不恢复执行，之后发送的
+    消息走普通 invoke 新一轮（与内部 /v1/agents/*/interrupt/dismiss 一致）。
+    """
+
+    session_id: str = Field(..., description="待忽略澄清卡片所属的会话 ID")
 
 
 # ---------------------------------------------------------------------------
@@ -162,11 +193,15 @@ class ExtTaskResponse(BaseModel):
     workflow_id: str
     workflow_version: str
     status: str
+    version: int = 1
     input: dict = Field(default_factory=dict)
     output: dict | None = None
     error: dict | None = None
-    created_at: str
-    updated_at: str
+    checkpoint: dict | None = None
+    created_by: str = ""
+    created_by_type: str = ""
+    created_at: datetime
+    updated_at: datetime
 
 
 # ---------------------------------------------------------------------------
@@ -197,8 +232,17 @@ class ExtMessageResponse(BaseModel):
     id: str
     role: str
     content: str
+    display_text: str = Field(default="", description="展示文案（快捷指令 label）；空则前端回退 content")
     timeline_entries: list[dict] = Field(default_factory=list)
     created_at: str
+    token_usage: dict | None = Field(
+        default=None,
+        description="本轮 token/耗时统计（llm_duration/tool_duration 秒）——前端过程卡「已完成 · 用时X」数据源",
+    )
+    files: list[FileRefResponse] | None = Field(
+        default=None,
+        description="用户消息携带的上传文件详情（由 file_ids 水合）；无附件时为 None",
+    )
 
 
 class ExtSessionDetailResponse(BaseModel):

@@ -110,13 +110,20 @@ async function refreshAccessToken(): Promise<string> {
 }
 
 /**
- * Redirect to /login, clearing auth state. Used when refresh fails.
+ * Redirect to /login, clearing auth state. Used when the session is
+ * unrecoverable (refresh failed, or any non-expiry 401).
+ *
+ * `reason` is the backend error code (e.g. ACCOUNT_DISABLED); the Login page
+ * reads it from ?reason= to tell the user WHY they were logged out instead of
+ * making them re-enter credentials just to hit the same error.
  */
-function redirectToLogin(): void {
+function redirectToLogin(reason?: string): void {
   useAuthStore.getState().clearAuth()
   if (window.location.pathname !== '/login') {
     const redirect = encodeURIComponent(window.location.pathname + window.location.search)
-    window.location.href = `/login?redirect=${redirect}`
+    const params = new URLSearchParams({ redirect })
+    if (reason) params.set('reason', reason)
+    window.location.href = `/login?${params.toString()}`
   }
 }
 
@@ -151,6 +158,21 @@ apiClient.interceptors.response.use(
           normalizeError({ code: 'TOKEN_EXPIRED', message: '登录已过期，请重新登录' }),
         )
       }
+    }
+
+    // Any other 401 (invalid/revoked token, disabled or deleted account) means
+    // the session is unrecoverable — redirect to login with the reason instead
+    // of silently rejecting, which used to render every page as mysteriously
+    // empty while the username chip still showed the "logged in" user.
+    if (status === 401) {
+      redirectToLogin(errorCode)
+    }
+
+    // License gate：业务 API 被 license 闸门拦下（403 LIC_E_*）时派发事件，
+    // App 根组件监听后 invalidate license status → 全屏激活向导即时出现。
+    // 不在此处跳转——闸门状态由 react-query 单点驱动，避免双路径漂移。
+    if (status === 403 && errorCode?.startsWith('LIC_E_')) {
+      window.dispatchEvent(new CustomEvent('agentflow-license-blocked', { detail: errorCode }))
     }
 
     return Promise.reject(normalizeError(error))
@@ -242,6 +264,27 @@ function normalizeError(
     }
   }
   return source as { code: string; message: string }
+}
+
+/**
+ * Extract a human-readable message from any thrown value.
+ *
+ * The response interceptor rejects with `NormalizedApiError` objects — plain
+ * objects, NOT Error instances — so a naive `e instanceof Error ? e.message :
+ * '...'` is ALWAYS false and silently swallows the backend's message (field
+ * validation issues, envelope messages, etc.). This helper reads `.message`
+ * off any object so callers surface the real server error instead of a generic
+ * fallback. Used by mutation `onError` handlers passed to toast.error().
+ */
+export function getErrorMessage(e: unknown, fallback = '请求失败'): string {
+  if (!e) return fallback
+  if (typeof e === 'string') return e
+  if (typeof e === 'object' && 'message' in e) {
+    const msg = (e as { message?: unknown }).message
+    if (typeof msg === 'string' && msg.trim()) return msg
+  }
+  if (e instanceof Error && e.message) return e.message
+  return fallback
 }
 
 export { apiClient }

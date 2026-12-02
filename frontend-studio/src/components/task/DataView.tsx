@@ -19,18 +19,22 @@
  * - 长文本折叠、超大对象折叠、祖先链循环引用检测；绝不以裸 JSON 作主展示。
  * - 「查看原始数据」折叠兜底（showRaw，默认开）仅供排障，4 个业务调用点都关闭。
  *
- * 主题：只写 dark 色 token（bg-[#09090b]/#18181b、text-[#fafafa]/#a1a1aa/#71717a、
- * border-[#27272a]），light 模式由 index.css 的 .theme-light 统一覆盖；彩色状态色
+ * 主题：只写 dark 色 token（bg-well/#18181b、text-ink/#a1a1aa/#71717a、
+ * border-line），light 模式由 index.css 的 .theme-light 统一覆盖；彩色状态色
  * （#10B981/#EF4444/#8B5CF6/#F59E0B/#3B82F6/#06B6D4）两主题通用。
  */
 import { useState, useContext, createContext, type ReactNode } from 'react'
 import {
   ChevronRight, AlertTriangle, ExternalLink, Workflow as WorkflowIcon,
-  Wrench, GitBranch, UserCheck, Clock,
+  Wrench, GitBranch, UserCheck, Clock, FileText, Download,
 } from 'lucide-react'
 import { Tag } from '../ui'
 import { Markdown } from '../Markdown'
 import { NODE_TYPE_LABEL } from './task-flow-utils'
+import { downloadFile } from '../../services/file-api'
+import { formatFileSize } from '../../lib/file-preview'
+import { countZi, truncateByZi } from '../../lib/text-stats'
+import { formatTimeShort } from '../../lib/formatTime'
 
 export type DataViewContext =
   | 'node_output' | 'event_data' | 'task_input' | 'approval_upstream' | 'generic'
@@ -58,6 +62,7 @@ const FIELD_LABEL: Record<string, string> = {
   node_id: '节点 ID', node_type: '节点类型', node_label: '节点名称',
   output_summary: '输出摘要', output: '输出',
   response: '回答', result: '执行结果',
+  files: '产出文件', file_id: '文件 ID',
   usage: 'Token 用量', total_tokens: 'Token 消耗', input_tokens: '输入 Tokens', output_tokens: '输出 Tokens',
   llm_calls: 'LLM 调用', tool_calls: '工具调用',
   agent_id: 'Agent', tool_name: '工具名称', tool_id: '工具 ID',
@@ -68,6 +73,9 @@ const FIELD_LABEL: Record<string, string> = {
   error: '错误', error_message: '错误信息', error_code: '错误码',
   branches: '分支', join_strategy: '汇聚策略', join_count: '汇聚数', scope: '作用域', start_nodes: '起始节点',
   status: '状态', timestamp: '时间',
+  // 循环节点输出（engine loop 分支；轮次明细走时间线按轮分组视图）
+  iterations: '执行轮数', converged: '是否收敛', stalled: '空转提前结束',
+  rounds: '各轮快照', verdict: '结论', text: '内容', id: '编号',
   created_at: '创建时间', updated_at: '更新时间', paused_at: '暂停时间', paused_at_node: '暂停节点',
   title: '标题', description: '描述',
   child_task_id: '子任务', workflow_id: '工作流', created_by: '创建者',
@@ -147,7 +155,7 @@ function RenderNode({ value, fieldKey, context, nodeType, depth, ancestors }: Re
 
   // 5. 数组
   if (Array.isArray(value)) {
-    if (ancestors.includes(value)) return <span className="text-[#71717a] italic text-[11px]">[循环引用]</span>
+    if (ancestors.includes(value)) return <span className="text-ink-dim text-[11px]">[循环引用]</span>
     if (value.length === 0) return <EmptyState text="空数组" />
     // 同质原始值 → 标签组
     if (isHomogeneousPrimitiveArray(value)) {
@@ -158,7 +166,7 @@ function RenderNode({ value, fieldKey, context, nodeType, depth, ancestors }: Re
     return (
       <div className="space-y-1.5">
         {value.map((item, idx) => (
-          <div key={idx} className="border-l-2 border-[#27272a] pl-2.5 py-0.5">
+          <div key={idx} className="border-l-2 border-line pl-2.5 py-0.5">
             <RenderNode
               value={item}
               context={context}
@@ -174,7 +182,7 @@ function RenderNode({ value, fieldKey, context, nodeType, depth, ancestors }: Re
 
   // 6. 对象
   if (isPlainObject(value)) {
-    if (ancestors.includes(value)) return <span className="text-[#71717a] italic text-[11px]">[循环引用]</span>
+    if (ancestors.includes(value)) return <span className="text-ink-dim text-[11px]">[循环引用]</span>
     const entries = Object.entries(value)
     if (entries.length === 0) return <EmptyState text="空对象" />
     return (
@@ -189,12 +197,30 @@ function RenderNode({ value, fieldKey, context, nodeType, depth, ancestors }: Re
   }
 
   // 7. 兜底（function / symbol / bigint 等罕见类型）
-  return <span className="text-[#d4d4d8] break-all text-[11px]">{String(value)}</span>
+  return <span className="text-ink-soft break-all text-[11px]">{String(value)}</span>
 }
 
 /* ─── 子组件 ─── */
 
-/** 对象 → 键值对网格，逐项递归；深层缩进 + 超长折叠 */
+/** 主题字段：节点输出的核心内容（置顶、放大渲染，突出主题）。 */
+const PRIMARY_KEYS = new Set(['response', 'result', 'output'])
+
+/** 可内联的值：标量或短字符串（与主题字段并列时单行「标签: 值」紧凑展示）。 */
+function isInlineable(v: unknown): boolean {
+  if (typeof v === 'number' || typeof v === 'boolean') return true
+  if (typeof v === 'string' && v !== '') {
+    const kind = detectStringKind(v)
+    return kind !== 'multiline' && kind !== 'long' && kind !== 'json-like'
+  }
+  return false
+}
+
+/** 已知紧凑字段：usage 等元信息对象由 matchKnownField 渲染为单行摘要，可内联。 */
+function isCompactKnownField(k: string, v: unknown): boolean {
+  return k.toLowerCase() === 'usage' && isPlainObject(v)
+}
+
+/** 对象 → 键值对网格，逐项递归；主题字段置顶放大、元字段内联、深层缩进。 */
 function KeyValueGrid({
   entries,
   context,
@@ -209,32 +235,87 @@ function KeyValueGrid({
   ancestors: object[]
 }) {
   const [expanded, setExpanded] = useState(false)
-  const visible = expanded ? entries : entries.slice(0, MAX_GRID_ENTRIES)
-  const rest = entries.length - visible.length
+  const isTop = depth === 0
+  // 顶层：主题字段（response/result/output）稳定置顶，其余保持原序。
+  const ordered = isTop
+    ? [...entries].sort(
+        ([a], [b]) => (PRIMARY_KEYS.has(a.toLowerCase()) ? 0 : 1) - (PRIMARY_KEYS.has(b.toLowerCase()) ? 0 : 1),
+      )
+    : entries
+  const visible = expanded ? ordered : ordered.slice(0, MAX_GRID_ENTRIES)
+  const rest = ordered.length - visible.length
 
   return (
-    <div className={`space-y-1.5 ${depth > 0 ? 'pl-2.5 border-l-2 border-[#27272a] bg-[#18181b]/40 rounded-r' : ''}`}>
-      {visible.map(([k, v]) => (
-        <div key={k} className="flex flex-col gap-0.5 min-w-0">
-          <span className="text-[10px] text-[#71717a] font-medium break-all">{FIELD_LABEL[k.toLowerCase()] ?? k}</span>
-          <div className="min-w-0">
-            <RenderNode
-              value={v}
-              fieldKey={k}
-              context={context}
-              nodeType={nodeType}
-              depth={depth + 1}
-              ancestors={ancestors}
-            />
+    <div className={`space-y-1 ${depth > 0 ? 'pl-2 border-l-2 border-line rounded-r' : ''}`}>
+      {visible.map(([k, v]) => {
+        const label = FIELD_LABEL[k.toLowerCase()] ?? k
+        const isPrimary = isTop && PRIMARY_KEYS.has(k.toLowerCase())
+
+        /* 主题字段：置顶块——淡标签 + 放大正文，底部分隔线与元信息拉开层次 */
+        if (isPrimary) {
+          return (
+            <div key={k} className="min-w-0 pb-1.5 mb-0.5 border-b border-line/70">
+              <div className="text-[11px] text-ink-dim font-medium mb-1">{label}</div>
+              <div className="min-w-0">
+                {typeof v === 'string' ? (
+                  <MarkdownBlock content={v} variant="primary" />
+                ) : (
+                  <RenderNode
+                    value={v}
+                    fieldKey={k}
+                    context={context}
+                    nodeType={nodeType}
+                    depth={depth + 1}
+                    ancestors={ancestors}
+                  />
+                )}
+              </div>
+            </div>
+          )
+        }
+
+        /* 内联元字段：标量/短文本/usage 摘要 → 单行「标签: 值」，高度减半 */
+        if (isTop && (isInlineable(v) || isCompactKnownField(k, v))) {
+          return (
+            <div key={k} className="flex items-baseline gap-2 min-w-0">
+              <span className="text-[11px] text-ink-dim font-medium shrink-0 truncate max-w-[8em]">{label}</span>
+              <div className="min-w-0 flex-1">
+                <RenderNode
+                  value={v}
+                  fieldKey={k}
+                  context={context}
+                  nodeType={nodeType}
+                  depth={depth + 1}
+                  ancestors={ancestors}
+                />
+              </div>
+            </div>
+          )
+        }
+
+        /* 复杂值（对象/数组/长文本）：标签行 + 值块 */
+        return (
+          <div key={k} className="flex flex-col gap-0.5 min-w-0">
+            <span className="text-[11px] text-ink-dim font-medium break-all">{label}</span>
+            <div className="min-w-0">
+              <RenderNode
+                value={v}
+                fieldKey={k}
+                context={context}
+                nodeType={nodeType}
+                depth={depth + 1}
+                ancestors={ancestors}
+              />
+            </div>
           </div>
-        </div>
-      ))}
+        )
+      })}
       {rest > 0 && (
         <button
           onClick={() => setExpanded(true)}
-          className="text-[10px] text-[#1E5EFF] hover:underline cursor-pointer"
+          className="text-[11px] text-link hover:underline cursor-pointer"
         >
-          显示全部 {entries.length} 项（还有 {rest} 项被折叠）
+          显示全部 {ordered.length} 项（还有 {rest} 项被折叠）
         </button>
       )}
     </div>
@@ -246,7 +327,7 @@ function BoolValue({ value }: { value: boolean }) {
 }
 
 function NumberValue({ value }: { value: number }) {
-  return <span className="font-mono text-[11px] text-[#d4d4d8]">{value}</span>
+  return <span className="font-mono text-[11px] text-ink-soft">{value}</span>
 }
 
 /** 字符串按形态分派：URL / 内嵌 JSON / 多行 / 长文本 / 短文本 */
@@ -259,7 +340,7 @@ function StringValue({ value, depth }: { value: string; depth: number }) {
         href={value}
         target="_blank"
         rel="noreferrer"
-        className="inline-flex items-center gap-1 text-[#1E5EFF] hover:underline min-w-0"
+        className="inline-flex items-center gap-1 text-link hover:underline min-w-0"
       >
         <span className="truncate max-w-[320px]">{value}</span>
         <ExternalLink size={11} className="shrink-0" />
@@ -279,29 +360,89 @@ function StringValue({ value, depth }: { value: string; depth: number }) {
     return <LongText text={value} />
   }
 
-  return <span className="text-[11px] text-[#d4d4d8] break-all">{value}</span>
+  return <span className="text-[11px] text-ink-soft break-all">{value}</span>
 }
 
-/** 长文本 / 多行文本 → 卡片 + 默认折叠前 N 字 */
-function LongText({ text, tone = 'default' }: { text: string; tone?: 'default' | 'danger' }) {
+/** 长文本 / 多行文本 → 卡片 + 默认折叠前 N 字（「字数」口径，与思考过程/
+ *  工具结果统计一致：CJK 每字 1、英文单词整体 1、空白不计）。
+ *  variant='primary'：主题字段正文——字号放大、亮色，突出主题。 */
+function LongText({
+  text,
+  tone = 'default',
+  variant = 'default',
+}: {
+  text: string
+  tone?: 'default' | 'danger'
+  variant?: 'default' | 'primary'
+}) {
   const [open, setOpen] = useState(false)
-  const isLong = text.length > LONG_TEXT_THRESHOLD
-  const bodyColor = tone === 'danger' ? 'text-rose-400' : 'text-[#d4d4d8]'
+  const ziCount = countZi(text)
+  const isLong = ziCount > LONG_TEXT_THRESHOLD
+  const bodyColor = tone === 'danger' ? 'text-sig-fail' : variant === 'primary' ? 'text-ink' : 'text-ink-soft'
+  const bodySize = variant === 'primary' ? 'text-[12px]' : 'text-[11px]'
   return (
     <div
-      className={`rounded bg-[#09090b] border p-2 ${
-        tone === 'danger' ? 'border-rose-500/30' : 'border-[#27272a]'
+      className={`rounded bg-well border p-2 ${
+        tone === 'danger' ? 'border-sig-fail/30' : 'border-line'
       }`}
     >
-      <div className={`${bodyColor} text-[11px] leading-relaxed whitespace-pre-wrap break-all`}>
-        {open || !isLong ? text : `${text.slice(0, LONG_TEXT_THRESHOLD)}…`}
+      <div className={`${bodyColor} ${bodySize} leading-relaxed whitespace-pre-wrap break-all`}>
+        {open || !isLong ? text : `${truncateByZi(text, LONG_TEXT_THRESHOLD)}…`}
       </div>
       {isLong && (
         <button
           onClick={() => setOpen((v) => !v)}
-          className="mt-1 text-[10px] text-[#1E5EFF] hover:underline cursor-pointer"
+          className="mt-1 text-[11px] text-link hover:underline cursor-pointer"
         >
-          {open ? '收起' : `展开（共 ${text.length} 字）`}
+          {open ? '收起' : `展开（共 ${ziCount} 字）`}
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** files（agent 产物文件列表）→ 文件卡片组；下载走 file-api，无 file_id 的条目仅展示 */
+function FilesValue({ items }: { items: Record<string, unknown>[] }) {
+  return (
+    <div className="space-y-1">
+      {items.map((it, idx) => (
+        <FileCard key={typeof it.file_id === 'string' ? it.file_id : idx} item={it} />
+      ))}
+    </div>
+  )
+}
+
+function FileCard({ item }: { item: Record<string, unknown> }) {
+  const fileId = typeof item.file_id === 'string' ? item.file_id : null
+  const name = typeof item.name === 'string' && item.name ? item.name : '未命名文件'
+  const size = typeof item.size === 'number' ? item.size : null
+  const [downloading, setDownloading] = useState(false)
+  const handleDownload = async () => {
+    if (!fileId || downloading) return
+    setDownloading(true)
+    try {
+      await downloadFile(fileId, name)
+    } catch (err) {
+      console.error('[download_file]', err)
+    } finally {
+      setDownloading(false)
+    }
+  }
+  return (
+    <div className="flex items-center gap-2 rounded bg-well border border-line px-2 py-1.5 min-w-0">
+      <FileText size={12} className="text-ink-dim shrink-0" />
+      <span className="flex-1 truncate text-[11px] text-ink-soft" title={name}>{name}</span>
+      {size != null && (
+        <span className="text-[11px] font-mono text-ink-dim shrink-0">{formatFileSize(size)}</span>
+      )}
+      {fileId && (
+        <button
+          onClick={handleDownload}
+          disabled={downloading}
+          className="inline-flex items-center text-[11px] text-ink-dim hover:text-link transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+          title="下载"
+        >
+          <Download size={12} />
         </button>
       )}
     </div>
@@ -316,12 +457,12 @@ function TagList({ items }: { items: (string | number | boolean)[] }) {
   return (
     <div className="flex flex-wrap gap-1">
       {visible.map((it, idx) => (
-        <Tag key={idx} color="default" className="!text-[10px]">{String(it)}</Tag>
+        <Tag key={idx} color="default" className="!text-[11px]">{String(it)}</Tag>
       ))}
       {rest > 0 && (
         <button
           onClick={() => setExpanded(true)}
-          className="text-[10px] text-[#1E5EFF] hover:underline cursor-pointer"
+          className="text-[11px] text-link hover:underline cursor-pointer"
         >
           +{rest}
         </button>
@@ -331,7 +472,7 @@ function TagList({ items }: { items: (string | number | boolean)[] }) {
 }
 
 function EmptyState({ text }: { text: string }) {
-  return <span className="text-[#71717a] italic text-[11px]">{text}</span>
+  return <span className="text-ink-dim text-[11px]">{text}</span>
 }
 
 /** 超出 MAX_DEPTH 的折叠占位 */
@@ -341,23 +482,17 @@ function DeepFallback({ value }: { value: unknown }) {
     : isPlainObject(value)
       ? Object.keys(value).length
       : 0
-  return <span className="text-[#71717a] italic text-[11px]">深度嵌套（{count} 项），已折叠</span>
-}
-
-/** 带「小标题」的语义区块（回答 / 执行结果） */
-function LabeledCard({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="rounded bg-[#09090b] border border-[#27272a] p-2">
-      <div className="text-[10px] text-[#71717a] font-medium mb-1">{label}</div>
-      {children}
-    </div>
-  )
+  return <span className="text-ink-dim text-[11px]">深度嵌套（{count} 项），已折叠</span>
 }
 
 /** Markdown 文本块（output_summary / response 等 LLM 文本）：复用聊天渲染栈，超长可滚动 */
-function MarkdownBlock({ content }: { content: string }) {
+function MarkdownBlock({ content, variant = 'default' }: { content: string; variant?: 'default' | 'primary' }) {
   return (
-    <div className="rounded bg-[#09090b] border border-[#27272a] p-2 max-h-64 overflow-y-auto scrollbar-custom prose-chat">
+    <div
+      className={`rounded bg-well border border-line p-2 max-h-64 overflow-y-auto scrollbar-custom prose-chat ${
+        variant === 'primary' ? 'text-[12px] text-ink' : ''
+      }`}
+    >
       <Markdown content={content} />
     </div>
   )
@@ -388,12 +523,12 @@ function RawJsonFallback({ value }: { value: unknown }) {
   if (!str || str === '{}' || str === '[]' || str === 'null' || str === '""') return null
   return (
     <details className="mt-2 group">
-      <summary className="cursor-pointer hover:text-[#1E5EFF] list-none flex items-center gap-1 text-[#71717a] text-[10px]">
+      <summary className="cursor-pointer hover:text-link list-none flex items-center gap-1 text-ink-dim text-[11px]">
         <ChevronRight className="w-2.5 h-2.5 group-open:hidden" />
         <ChevronRight className="w-2.5 h-2.5 hidden group-open:inline rotate-90" />
         查看原始数据
       </summary>
-      <pre className="rounded p-2 mt-1 overflow-x-auto max-h-64 scrollbar-custom font-mono bg-[#09090b] text-[#a1a1aa] border border-[#27272a] text-[10px]">
+      <pre className="rounded p-2 mt-1 overflow-x-auto max-h-64 scrollbar-custom font-mono bg-well text-ink-dim border border-line text-[11px]">
         {str}
       </pre>
     </details>
@@ -432,9 +567,9 @@ function matchKnownField(
   // 时间戳类 key（所有 context）
   if (looksLikeTimestamp(k, value)) {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] text-[#d4d4d8]" title={value}>
-        <Clock size={11} className="text-[#71717a]" />
-        {formatTimestamp(value)}
+      <span className="inline-flex items-center gap-1 text-[11px] text-ink-soft" title={value}>
+        <Clock size={11} className="text-ink-dim" />
+        {formatTimeShort(value)}
       </span>
     )
   }
@@ -443,7 +578,7 @@ function matchKnownField(
   if (typeof value === 'string' && (k === 'error' || k === 'error_message')) {
     return (
       <div className="flex gap-1.5 items-start">
-        <AlertTriangle size={11} className="text-rose-400 shrink-0 mt-1" />
+        <AlertTriangle size={11} className="text-sig-fail shrink-0 mt-1" />
         <div className="flex-1 min-w-0">
           <LongText text={value} tone="danger" />
         </div>
@@ -452,8 +587,24 @@ function matchKnownField(
   }
 
   // timeout_ms → 时长格式化
+  // usage（token 用量）→ 单行紧凑摘要（悬停看明细），不占块状空间
+  if (k === 'usage' && isPlainObject(value)) {
+    const total = Number((value as Record<string, unknown>).total_tokens ?? 0)
+    const input = Number((value as Record<string, unknown>).input_tokens ?? 0)
+    const output = Number((value as Record<string, unknown>).output_tokens ?? 0)
+    const fmt = (n: number) => n.toLocaleString('en-US')
+    return (
+      <span
+        className="font-mono text-[11px] text-ink-dim"
+        title={`total ${fmt(total)} · input ${fmt(input)} · output ${fmt(output)}`}
+      >
+        {fmt(total)} tokens（入 {fmt(input)} / 出 {fmt(output)}）
+      </span>
+    )
+  }
+
   if (k === 'timeout_ms' && typeof value === 'number') {
-    return <span className="text-[11px] text-[#d4d4d8]" title={`${value} ms`}>{formatDuration(value)}</span>
+    return <span className="text-[11px] text-ink-soft" title={`${value} ms`}>{formatDuration(value)}</span>
   }
 
   // timeout_action → 中文徽标
@@ -461,21 +612,31 @@ function matchKnownField(
     return <Tag color="orange">{TIMEOUT_ACTION_LABEL[value.toLowerCase()] ?? value}</Tag>
   }
 
-  // response（agent 输出）→ 「回答」Markdown 卡（LLM 回复天然含格式）
+  // response（agent 输出）→ Markdown 卡（LLM 回复天然含格式）。
+  // 键值网格已在字段上方展示「回答」标签，这里不再包 LabeledCard，避免双重标签。
   if (k === 'response' && typeof value === 'string') {
-    return <LabeledCard label="回答"><MarkdownBlock content={value} /></LabeledCard>
+    return <MarkdownBlock content={value} />
   }
 
-  // result（tool 输出）→ 「执行结果」子区
+  // files（agent 产物文件列表）→ 文件卡片（名称/大小 + 下载；
+  // 富预览走任务级「产物文件」区 TaskOutputFiles）
+  if (
+    k === 'files' && Array.isArray(value) && value.length > 0 &&
+    value.every((it) => it != null && typeof it === 'object')
+  ) {
+    return <FilesValue items={value as Record<string, unknown>[]} />
+  }
+
+  // result（tool 输出）→ 自带边框的文本/递归内容（网格已有「执行结果」标签）
   if (k === 'result') {
     if (typeof value === 'string') {
-      return <LabeledCard label="执行结果"><LongText text={value} /></LabeledCard>
+      return <LongText text={value} />
     }
     if (typeof value === 'object' && value !== null) {
       return (
-        <LabeledCard label="执行结果">
+        <div className="rounded bg-well border border-line p-2">
           <RenderNode value={value} context="generic" depth={depth + 1} ancestors={[]} />
-        </LabeledCard>
+        </div>
       )
     }
   }
@@ -498,7 +659,7 @@ function matchKnownField(
   // approved_by → 带 图标行
   if (k === 'approved_by' && typeof value === 'string') {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] text-[#d4d4d8]">
+      <span className="inline-flex items-center gap-1 text-[11px] text-ink-soft">
         <UserCheck size={11} className="text-[#10B981]" />
         {value}
       </span>
@@ -508,9 +669,9 @@ function matchKnownField(
   // selected_branch（gateway）→ 命中分支
   if (k === 'selected_branch' && typeof value === 'string') {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] text-[#d4d4d8]">
-        <GitBranch size={11} className="text-[#3B82F6]" />
-        <code className="font-mono text-[#1E5EFF] break-all">{value}</code>
+      <span className="inline-flex items-center gap-1 text-[11px] text-ink-soft">
+        <GitBranch size={11} className="text-link" />
+        <code className="font-mono text-link break-all">{value}</code>
       </span>
     )
   }
@@ -518,7 +679,7 @@ function matchKnownField(
   // condition（gateway）→ 条件表达式
   if (k === 'condition' && typeof value === 'string') {
     return (
-      <code className="font-mono text-[10px] text-[#a1a1aa] bg-[#09090b] border border-[#27272a] rounded px-1.5 py-0.5 break-all">
+      <code className="font-mono text-[11px] text-ink-dim bg-well border border-line rounded px-1.5 py-0.5 break-all">
         {value}
       </code>
     )
@@ -544,7 +705,7 @@ function matchKnownField(
     return (
       <div className="flex flex-wrap gap-1">
         {value.map((opt, idx) => (
-          <Tag key={idx} color="#8B5CF6">{opt}</Tag>
+          <Tag key={idx} color="#a1a1aa">{opt}</Tag>
         ))}
       </div>
     )
@@ -557,7 +718,7 @@ function matchKnownField(
 
   // node_id → 等宽小字（通常为 UUID）
   if (k === 'node_id' && typeof value === 'string') {
-    return <code className="font-mono text-[10px] text-[#a1a1aa] break-all">{value}</code>
+    return <code className="font-mono text-[11px] text-ink-dim break-all">{value}</code>
   }
 
   return undefined
@@ -605,7 +766,7 @@ function detectStringKind(s: string): 'url' | 'json-like' | 'multiline' | 'long'
     if (tryParseJsonLike(t) !== undefined) return 'json-like'
   }
   if (s.includes('\n')) return 'multiline'
-  if (s.length > LONG_TEXT_THRESHOLD) return 'long'
+  if (countZi(s) > LONG_TEXT_THRESHOLD) return 'long'
   return 'short'
 }
 
@@ -621,18 +782,6 @@ function formatDuration(ms: number): string {
   const hr = Math.floor(totalMin / 60)
   const min = totalMin % 60
   return min ? `${hr} 时 ${min} 分` : `${hr} 小时`
-}
-
-/** ISO → MM-DD HH:mm:ss；解析失败原样返回 */
-function formatTimestamp(iso: string): string {
-  try {
-    const d = new Date(iso)
-    if (Number.isNaN(d.getTime())) return iso
-    const pad = (n: number) => String(n).padStart(2, '0')
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-  } catch {
-    return iso
-  }
 }
 
 /** key 看起来是时间戳字段 且值能被 Date.parse 解析 */

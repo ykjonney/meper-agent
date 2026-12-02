@@ -187,6 +187,210 @@ class TestNodeConfiguration:
         assert any(i.code == "EMPTY_GATEWAY_CONDITIONS" for i in result.warnings)
 
 
+class TestAgentNodeNewConfigs:
+    """agent 节点新配置（insufficient_branch / output_schema）校验。"""
+
+    def test_insufficient_branch_to_missing_node_fails(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "insufficient_branch": "ghost_node",  # 不存在
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_INSUFFICIENT_BRANCH" for i in result.errors)
+
+    def test_insufficient_branch_to_self_fails(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "insufficient_branch": "agent1",  # 指向自身（回边）
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_INSUFFICIENT_BRANCH" for i in result.errors)
+
+    def test_valid_insufficient_branch_passes(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "insufficient_branch": "human1",
+            }},
+            {"node_id": "human1", "type": "human", "config": {
+                "title": "请补充信息", "next_nodes": [{"target": "end"}],
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert result.is_valid
+        # insufficient_branch 计入连边索引：human1 不因无 next_nodes 入边被判孤儿
+        assert not any(
+            i.code == "ORPHAN_NODE" and i.node_id == "human1" for i in result.warnings
+        )
+
+    def test_response_schema_invalid_type(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": [
+                    {"name": "status", "type": "object-typo"},
+                ]},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_RESPONSE_SCHEMA" for i in result.errors)
+
+    def test_response_schema_enum_requires_values(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": [
+                    {"name": "status", "type": "enum"},  # 缺 enum_values
+                ]},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_RESPONSE_SCHEMA" for i in result.errors)
+
+    def test_response_schema_missing_name(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": [{"type": "string"}]},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_RESPONSE_SCHEMA" for i in result.errors)
+
+    def test_response_schema_illegal_field_name(self):
+        """字段名含特殊字符会破坏 {{node.response.field}} 引用。"""
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": [
+                    {"name": "bad-name", "type": "string"},
+                ]},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_RESPONSE_SCHEMA" for i in result.errors)
+
+    def test_response_schema_deep_nesting_allowed(self):
+        """三层嵌套 + 第二层对象列表合法（嵌套可继续深入）。"""
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": [
+                    {"name": "report", "type": "object", "fields": [
+                        {"name": "sections", "type": "object", "fields": [
+                            {"name": "title", "type": "string"},
+                        ]},
+                    ]},
+                ]},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert result.is_valid
+
+    def test_response_schema_beyond_depth_limit_rejected(self):
+        """嵌套超过防御上限（5 层）报错。"""
+        def nested(level: int) -> dict:
+            node = {"name": "leaf", "type": "string"}
+            for _ in range(level):
+                node = {"name": "n", "type": "object", "fields": [node]}
+            return node
+
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": [nested(6)]},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_RESPONSE_SCHEMA" for i in result.errors)
+
+    def test_response_schema_empty_fields_rejected(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": []},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "INVALID_RESPONSE_SCHEMA" for i in result.errors)
+
+    def test_response_schema_text_is_valid(self):
+        """type=text 等价未声明（零配置），合法。"""
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "text"},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert result.is_valid
+
+    def test_response_schema_valid_nested_passes(self):
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "agent1"}]}},
+            {"node_id": "agent1", "type": "agent", "config": {
+                "agent_id": "agent_xxx",
+                "response_schema": {"type": "object", "fields": [
+                    {"name": "status", "type": "enum", "required": True,
+                     "enum_values": ["completed", "insufficient_info"]},
+                    {"name": "summary", "type": "string", "required": True},
+                    {"name": "author", "type": "object", "fields": [
+                        {"name": "name", "type": "string"},
+                    ]},
+                ]},
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert result.is_valid
+
+
 # ── Edge Cases ──
 
 
@@ -217,6 +421,71 @@ class TestEdgeCases:
 
         result = validate_workflow(workflow)
         assert result.is_valid
+
+
+# ── 唯一入口 / 悬空 target / 网关默认分支 ──
+
+
+class TestSingleStartAndDanglingTargets:
+    """start 唯一、悬空下游、网关无默认分支。"""
+
+    def test_multiple_start_nodes_is_error(self):
+        """start 节点只能有一个——多 start 升为 ERROR。"""
+        workflow = _make_workflow([
+            {"node_id": "start1", "type": "start", "config": {"next_nodes": [{"target": "end"}]}},
+            {"node_id": "start2", "type": "start", "config": {}},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(
+            i.code == "MULTIPLE_START_NODES" and i.severity == ValidationSeverity.ERROR
+            for i in result.issues
+        )
+
+    def test_dangling_next_nodes_target(self):
+        """next_nodes 指向不存在的节点 → DANGLING_NEXT_TARGET ERROR。"""
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "ghost"}]}},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert not result.is_valid
+        assert any(i.code == "DANGLING_NEXT_TARGET" for i in result.errors)
+
+    def test_dangling_gateway_and_parallel_targets(self):
+        """gateway conditions/default 与 parallel branches 的悬空 target 同样拦截。"""
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "g"}]}},
+            {"node_id": "g", "type": "gateway", "config": {
+                "conditions": [{"target": "ghost_a", "expression": "{{ start.x }}"}],
+                "default_branch": "ghost_b",
+            }},
+            {"node_id": "p", "type": "parallel", "config": {
+                "branches": [{"start_node": "ghost_c"}],
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        codes = [i.code for i in result.errors if i.code == "DANGLING_NEXT_TARGET"]
+        assert len(codes) == 3
+
+    def test_gateway_without_default_branch_warns(self):
+        """网关未配默认分支（条件全不匹配会静默截断）→ WARNING。"""
+        workflow = _make_workflow([
+            {"node_id": "start", "type": "start", "config": {"next_nodes": [{"target": "g"}]}},
+            {"node_id": "g", "type": "gateway", "config": {
+                "conditions": [{"target": "end", "expression": "{{ start.x }}"}],
+            }},
+            {"node_id": "end", "type": "end", "config": {}},
+        ])
+
+        result = validate_workflow(workflow)
+        assert result.is_valid  # 仅 WARNING 不阻断
+        assert any(i.code == "GATEWAY_NO_DEFAULT" for i in result.warnings)
 
 
 # ── Integration Test ──

@@ -18,12 +18,16 @@ import { Loader2 } from 'lucide-react'
 
 import { REFRESH_TOKEN_KEY, useAuthStore } from '../stores/auth-store'
 import { authApi } from '../services/auth-api'
+import { usePermissionSync } from '../hooks/use-permission-sync'
 
 export function AuthInitializer({ children }: { children: ReactNode }) {
   const isInitializing = useAuthStore((s) => s.isInitializing)
   const setInitializing = useAuthStore((s) => s.setInitializing)
   const setAuth = useAuthStore((s) => s.setAuth)
   const clearAuth = useAuthStore((s) => s.clearAuth)
+
+  // 登录态存续期间持续同步 /auth/me：角色/权限变更 ≤60s 或窗口聚焦即生效。
+  usePermissionSync()
 
   useEffect(() => {
     const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY)
@@ -54,6 +58,8 @@ export function AuthInitializer({ children }: { children: ReactNode }) {
           username: user.username,
           role: user.role,
           permissions: user.permissions ?? [],
+          permission_labels: user.permission_labels,
+          isSuperAdmin: Boolean(user.is_super_admin),
         })
         localStorage.setItem(REFRESH_TOKEN_KEY, refresh_token)
       })
@@ -64,6 +70,11 @@ export function AuthInitializer({ children }: { children: ReactNode }) {
       .finally(() => {
         if (!cancelled) {
           setInitializing(false)
+          // 静默恢复成功后若仍停在 /login URL（redirectToLogin 遗留），
+          // 回到主界面——否则 URL 与认证状态永久错位，形成登录循环。
+          if (window.location.pathname === '/login') {
+            window.location.replace('/')
+          }
         }
       })
 
@@ -74,16 +85,15 @@ export function AuthInitializer({ children }: { children: ReactNode }) {
 
   // Full-screen spinner during the refresh-check window. Avoids a white flash
   // of the Login page for authenticated users. Reads the persisted theme so the
-  // splash matches the resolved palette (dark → #09090b, light → slate-50),
-  // mirroring how Login.tsx resolves its own theme.
+  // splash matches the resolved palette (v3.2: 亮色为默认).
   if (isInitializing) {
     const theme =
-      (localStorage.getItem('agentflow_theme') as 'dark' | 'light') || 'dark'
+      (localStorage.getItem('agentflow_theme') as 'dark' | 'light') || 'light'
     const isDark = theme === 'dark'
     return (
       <div
         className={`theme-${theme} flex items-center justify-center h-screen ${
-          isDark ? 'bg-[#09090b]' : 'bg-slate-50'
+          isDark ? 'bg-well' : 'bg-slate-50'
         }`}
       >
         <Loader2 className="w-6 h-6 text-indigo-400 animate-spin" />

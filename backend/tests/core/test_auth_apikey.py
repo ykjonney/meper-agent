@@ -1,10 +1,15 @@
 """Tests for API Key generation, verification, and auth principal."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from app.core.auth_apikey import ApiKeyPrincipal, get_api_key_principal
-from app.core.errors import AppError, ForbiddenError, UnauthorizedError
+from app.core.auth_apikey import (
+    ApiKeyPrincipal,
+    get_api_key_principal,
+    get_api_key_principal_allow_unbound,
+)
+from app.core.errors import ForbiddenError, UnauthorizedError
 from app.services.api_key_service import (
     _extract_prefix,
     _generate_raw_key,
@@ -167,30 +172,22 @@ class TestApiKeyPrincipal:
 class TestGetApiKeyPrincipal:
     """End-to-end tests for the ``get_api_key_principal`` dependency.
 
-    Covers both legacy mode (``user_info_url`` empty) and callback-verification
-    mode (``user_info_url`` set), plus all error branches added in Story 8.2.
+    新模型（mcp-credential-broker）：X-User-Token 必填，必须是 MEPER 签发的
+    通用 token，本地校验后解出 token 记录 id（= user_id = token_record_id）。
+    旧的两模式（legacy/callback-introspection）已废弃。
     """
 
     @pytest.fixture
-    def legacy_doc(self):
+    def api_key_doc(self):
         return {
             "_id": "apikey_01",
             "owner_user_id": "user_owner",
             "scopes": ["agents:invoke"],
             "bindings": {"agents": [], "workflows": []},
             "rate_limit": 60,
-            "user_info_url": "",
-        }
-
-    @pytest.fixture
-    def callback_doc(self):
-        return {
-            "_id": "apikey_02",
-            "owner_user_id": "user_owner",
-            "scopes": ["agents:invoke"],
-            "bindings": {"agents": [], "workflows": []},
-            "rate_limit": 60,
-            "user_info_url": "https://partner.example.com/introspect",
+            "app_id": "app_01",
+            "introspect_url": "https://auth.example.com/introspect",
+            "user_info_url": "",  # 保留字段，不再使用
         }
 
     def _make_request(self, headers: dict | None = None):
@@ -208,54 +205,141 @@ class TestGetApiKeyPrincipal:
         }
         return Request(scope)
 
-    async def test_legacy_mode_user_id_stays_none(self, monkeypatch, legacy_doc):
-        """AC4: legacy mode does not touch user_id; route layer composes it."""
+    _ACTIVE_PLATFORM_USER = {"_id": "user_platform_01", "status": "active"}
+    _UNSET = object()
+
+    def _mock_platform_user(
+        self,
+        monkeypatch,
+        *,
+        user_doc: dict | None = _UNSET,  # type: ignore[assignment]
+    ):
+        """Mock 平台用户回查（⑥ 步防孤儿映射）——不 mock 会真连 Mongo。
+
+        默认返回 active 用户；显式传 user_doc=None 模拟「已删除」
+        （get_user_by_id 返回 None）。
+        """
+        from app.services.user_service import UserService
+
+        if user_doc is self._UNSET:
+            user_doc = self._ACTIVE_PLATFORM_USER
+        monkeypatch.setattr(
+            UserService, "get_user_by_id", AsyncMock(return_value=user_doc)
+        )
+
+    async def test_resolves_user_id_from_token_record(self, monkeypatch, api_key_doc):
+        """introspection 通过 + external_identities 命中 → user_id = platform_user_id。"""
         from app.services.api_key_service import ApiKeyService
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
 
         monkeypatch.setattr(
-            ApiKeyService, "verify_key", AsyncMock(return_value=legacy_doc)
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
         )
-        # Even if X-User-Token is present, legacy mode ignores it.
-        request = self._make_request({"X-User-Token": "Bearer some-token"})
+        monkeypatch.setattr(
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
+        )
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=True, username="bob")),
+        )
+        monkeypatch.setattr(
+            ExternalIdentityService,
+            "find_by_sub",
+            AsyncMock(return_value={"platform_user_id": "user_platform_01"}),
+        )
+        self._mock_platform_user(monkeypatch)
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
 
         principal = await get_api_key_principal(
             request, authorization="Bearer af_live_test"
         )
 
-        assert principal.user_info_url == ""
-        assert principal.user_id is None  # Route layer composes from visitor_id.
+        assert principal.user_id == "user_platform_01"
+        assert principal.token_record_id == "user_platform_01"
+        assert principal.user_token == "meper_xxx"
 
-    async def test_callback_mode_resolves_user_id(self, monkeypatch, callback_doc):
-        """AC5: callback mode resolves user_id from introspection."""
+    async def test_identity_anchor_prefers_stable_sub(self, monkeypatch, api_key_doc):
+        """身份锚点 v4.2：introspection 有 sub → 以其为锚组 sub（改名不漂移）。"""
         from app.services.api_key_service import ApiKeyService
-        from app.services.user_auth_service import IntrospectionResult
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
 
         monkeypatch.setattr(
-            ApiKeyService, "verify_key", AsyncMock(return_value=callback_doc)
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
         )
         monkeypatch.setattr(
-            "app.services.user_auth_service.UserAuthService.introspect",
-            AsyncMock(
-                return_value=IntrospectionResult(
-                    active=True, sub="user-123", username="zhangsan"
-                )
-            ),
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
         )
-        request = self._make_request({"X-User-Token": "Bearer abc"})
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(
+                active=True, sub="extuid_888", username="bob",
+            )),
+        )
+        find_mock = AsyncMock(return_value={"platform_user_id": "user_platform_01"})
+        monkeypatch.setattr(ExternalIdentityService, "find_by_sub", find_mock)
+        self._mock_platform_user(monkeypatch)
 
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
         principal = await get_api_key_principal(
             request, authorization="Bearer af_live_test"
         )
 
-        assert principal.user_info_url == callback_doc["user_info_url"]
-        assert principal.user_id == "user_owner:user-123"
+        # sub 查询（而非 username）
+        assert find_mock.await_args.args[0] == "app_01:extuid_888"
+        assert principal.user_id == "user_platform_01"
+        assert principal.ext_user_id == "extuid_888"
+        assert principal.ext_username == "bob"
 
-    async def test_callback_mode_missing_token_raises(self, monkeypatch, callback_doc):
-        """AC5: missing X-User-Token in callback mode → EXT_USER_TOKEN_MISSING."""
+    async def test_no_sub_falls_back_to_username(self, monkeypatch, api_key_doc):
+        """接入方无 sub 字段 → 退回 username 为锚（与 v4.1 行为一致）。"""
+        from app.services.api_key_service import ApiKeyService
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
+
+        monkeypatch.setattr(
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
+        )
+        monkeypatch.setattr(
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
+        )
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=True, username="bob")),
+        )
+        find_mock = AsyncMock(return_value={"platform_user_id": "user_platform_01"})
+        monkeypatch.setattr(ExternalIdentityService, "find_by_sub", find_mock)
+        self._mock_platform_user(monkeypatch)
+
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
+        principal = await get_api_key_principal(
+            request, authorization="Bearer af_live_test"
+        )
+
+        # 只查了一次：username 维度（无 sub 时不做 legacy 双查）
+        assert find_mock.await_count == 1
+        assert find_mock.await_args.args[0] == "app_01:bob"
+        assert principal.ext_user_id == "bob"
+
+    async def test_missing_user_token_raises(self, monkeypatch, api_key_doc):
+        """X-User-Token 缺失 → EXT_USER_TOKEN_MISSING。"""
         from app.services.api_key_service import ApiKeyService
 
         monkeypatch.setattr(
-            ApiKeyService, "verify_key", AsyncMock(return_value=callback_doc)
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
         )
         request = self._make_request({})
 
@@ -263,66 +347,224 @@ class TestGetApiKeyPrincipal:
             await get_api_key_principal(request, authorization="Bearer af_live_test")
         assert exc.value.code == "EXT_USER_TOKEN_MISSING"
 
-    async def test_callback_mode_invalid_token_raises(self, monkeypatch, callback_doc):
-        """AC5: introspection active=false → EXT_USER_TOKEN_INVALID."""
+    async def test_invalid_user_token_raises(self, monkeypatch, api_key_doc):
+        """introspection 返回 inactive → EXT_USER_TOKEN_INVALID。"""
         from app.services.api_key_service import ApiKeyService
-        from app.services.user_auth_service import IntrospectionResult
+        from app.services.application_service import ApplicationService
+        from app.services.user_auth_service import UserAuthService
 
         monkeypatch.setattr(
-            ApiKeyService, "verify_key", AsyncMock(return_value=callback_doc)
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
         )
         monkeypatch.setattr(
-            "app.services.user_auth_service.UserAuthService.introspect",
-            AsyncMock(return_value=IntrospectionResult(active=False)),
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
         )
-        request = self._make_request({"X-User-Token": "Bearer expired"})
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=False, username="")),
+        )
+        request = self._make_request({"X-User-Token": "Bearer meper_bad"})
 
         with pytest.raises(UnauthorizedError) as exc:
             await get_api_key_principal(request, authorization="Bearer af_live_test")
         assert exc.value.code == "EXT_USER_TOKEN_INVALID"
 
-    async def test_callback_mode_missing_sub_raises(self, monkeypatch, callback_doc):
-        """AC5: introspection returned active=true but no sub → EXT_USER_TOKEN_INVALID."""
+    async def test_deleted_platform_user_raises(self, monkeypatch, api_key_doc):
+        """孤儿映射：identity 命中但平台用户已删 → 401 EXT_USER_NOT_BOUND。
+
+        delete_user 漏清/清理失败时 external_identities 仍指向已删用户，
+        不回查则鉴权照常放行、client 端以悬空身份继续使用。
+        """
         from app.services.api_key_service import ApiKeyService
-        from app.services.user_auth_service import IntrospectionResult
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
 
         monkeypatch.setattr(
-            ApiKeyService, "verify_key", AsyncMock(return_value=callback_doc)
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
         )
         monkeypatch.setattr(
-            "app.services.user_auth_service.UserAuthService.introspect",
-            AsyncMock(return_value=IntrospectionResult(active=True, sub="")),
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
         )
-        request = self._make_request({"X-User-Token": "Bearer weird"})
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=True, username="bob")),
+        )
+        monkeypatch.setattr(
+            ExternalIdentityService,
+            "find_by_sub",
+            AsyncMock(return_value={"platform_user_id": "user_platform_01"}),
+        )
+        self._mock_platform_user(monkeypatch, user_doc=None)
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
 
         with pytest.raises(UnauthorizedError) as exc:
             await get_api_key_principal(request, authorization="Bearer af_live_test")
-        assert exc.value.code == "EXT_USER_TOKEN_INVALID"
+        assert exc.value.code == "EXT_USER_NOT_BOUND"
 
-    async def test_callback_mode_service_unavailable_propagates(
-        self, monkeypatch, callback_doc
+    async def test_disabled_platform_user_raises(self, monkeypatch, api_key_doc):
+        """平台用户已禁用 → 401 EXT_USER_NOT_BOUND（对齐 JWT 链路语义）。"""
+        from app.services.api_key_service import ApiKeyService
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
+
+        monkeypatch.setattr(
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
+        )
+        monkeypatch.setattr(
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
+        )
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=True, username="bob")),
+        )
+        monkeypatch.setattr(
+            ExternalIdentityService,
+            "find_by_sub",
+            AsyncMock(return_value={"platform_user_id": "user_platform_01"}),
+        )
+        self._mock_platform_user(
+            monkeypatch,
+            user_doc={"_id": "user_platform_01", "status": "disabled"},
+        )
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
+
+        with pytest.raises(UnauthorizedError) as exc:
+            await get_api_key_principal(request, authorization="Bearer af_live_test")
+        assert exc.value.code == "EXT_USER_NOT_BOUND"
+
+    async def test_relaxed_deleted_platform_user_passes_unbound(
+        self, monkeypatch, api_key_doc
     ):
-        """AC7: AppError(503/504) from introspection propagates unchanged."""
+        """relaxed + 孤儿映射（已删用户）→ 视同未绑定放行。
+
+        首绑门页 bootstrap/PUT 走 relaxed 鉴权——孤儿回查不豁免 relaxed
+        会把门页自身拦死：strict 401 引导用户去重新授权，门页却 401。
+        """
         from app.services.api_key_service import ApiKeyService
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
 
         monkeypatch.setattr(
-            ApiKeyService, "verify_key", AsyncMock(return_value=callback_doc)
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
+        )
+        monkeypatch.setattr(
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
+        )
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=True, username="bob")),
+        )
+        monkeypatch.setattr(
+            ExternalIdentityService,
+            "find_by_sub",
+            AsyncMock(return_value={"platform_user_id": "user_platform_01"}),
+        )
+        self._mock_platform_user(monkeypatch, user_doc=None)
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
+
+        principal = await get_api_key_principal_allow_unbound(
+            request, authorization="Bearer af_live_test"
         )
 
-        async def _raise(*_):
-            raise AppError(
-                code="EXT_USER_SERVICE_UNAVAILABLE",
-                message="down",
-                status_code=503,
-            )
+        assert principal.user_id is None
+        assert principal.token_record_id is None
+        # 身份锚照常携带：PUT 授权时以 ext_user_id 组 sub 接管孤儿映射
+        assert principal.ext_username == "bob"
+        assert principal.ext_user_id == "bob"
+
+    async def test_relaxed_disabled_platform_user_passes_unbound(
+        self, monkeypatch, api_key_doc
+    ):
+        """relaxed + 禁用用户 → 同样视同未绑定放行（门页可达）。
+
+        重新授权能否接管由 bind_credential 决定（禁用维持抢注冲突，
+        不绕过管理员停用）；鉴权层只负责放行到授权端点。
+        """
+        from app.services.api_key_service import ApiKeyService
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
 
         monkeypatch.setattr(
-            "app.services.user_auth_service.UserAuthService.introspect",
-            _raise,
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
         )
-        request = self._make_request({"X-User-Token": "Bearer abc"})
+        monkeypatch.setattr(
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
+        )
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=True, username="bob")),
+        )
+        monkeypatch.setattr(
+            ExternalIdentityService,
+            "find_by_sub",
+            AsyncMock(return_value={"platform_user_id": "user_platform_01"}),
+        )
+        self._mock_platform_user(
+            monkeypatch,
+            user_doc={"_id": "user_platform_01", "status": "disabled"},
+        )
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
 
-        with pytest.raises(AppError) as exc:
-            await get_api_key_principal(request, authorization="Bearer af_live_test")
-        assert exc.value.code == "EXT_USER_SERVICE_UNAVAILABLE"
-        assert exc.value.status_code == 503
+        principal = await get_api_key_principal_allow_unbound(
+            request, authorization="Bearer af_live_test"
+        )
+
+        assert principal.user_id is None
+        assert principal.ext_username == "bob"
+        assert principal.ext_user_id == "bob"
+
+    async def test_relaxed_active_platform_user_keeps_identity(
+        self, monkeypatch, api_key_doc
+    ):
+        """relaxed + 健康映射 → 仍设置 user_id（bootstrap 显示已绑定）。"""
+        from app.services.api_key_service import ApiKeyService
+        from app.services.application_service import ApplicationService
+        from app.services.external_identity_service import ExternalIdentityService
+        from app.services.user_auth_service import UserAuthService
+
+        monkeypatch.setattr(
+            ApiKeyService, "verify_key", AsyncMock(return_value=api_key_doc)
+        )
+        monkeypatch.setattr(
+            ApplicationService,
+            "get_application",
+            AsyncMock(return_value={"_id": "app_01", "name": "测试应用"}),
+        )
+        monkeypatch.setattr(
+            UserAuthService,
+            "introspect",
+            AsyncMock(return_value=SimpleNamespace(active=True, username="bob")),
+        )
+        monkeypatch.setattr(
+            ExternalIdentityService,
+            "find_by_sub",
+            AsyncMock(return_value={"platform_user_id": "user_platform_01"}),
+        )
+        self._mock_platform_user(monkeypatch)
+        request = self._make_request({"X-User-Token": "Bearer meper_xxx"})
+
+        principal = await get_api_key_principal_allow_unbound(
+            request, authorization="Bearer af_live_test"
+        )
+
+        assert principal.user_id == "user_platform_01"
+        assert principal.token_record_id == "user_platform_01"

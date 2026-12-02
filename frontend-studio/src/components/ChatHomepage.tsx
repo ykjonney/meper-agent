@@ -1,437 +1,87 @@
-import { useState, useRef, useEffect, FormEvent, useCallback, type MouseEvent, type ChangeEvent } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useMemo, Fragment, FormEvent, useCallback, type MouseEvent, type ChangeEvent, type ReactNode } from 'react';
 import { Agent, Message, type ChatAttachment, type TimelineEntry } from '../types';
 import {
-  Send, Plus, ChevronDown, Sparkles, Trash2, FileCode, CheckCircle,
-  Bot, Terminal, Loader2, Paperclip, Brain, X,
-  Wrench, AlertTriangle, ChevronRight, User, Download, FileText, Image as ImageIcon,
+  Send, Plus, FileCode, CheckCircle, Check,
+  Bot, Terminal, Loader2, Paperclip, Brain, X, ClipboardList, ShieldAlert,
+  Wrench, AlertTriangle, ChevronRight, ChevronDown, User, Download, FileText, Image as ImageIcon, Mic, Copy, RotateCcw,
+  PenLine, SquarePen, FolderSearch, Search, Globe, Link2, BarChart3, FileSearch, BookOpen,
+  ThumbsUp, ThumbsDown, PanelRight, Workflow,
+  FolderOpen, LayoutDashboard, Shield, ArrowLeftRight, Key,
 } from 'lucide-react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { toast } from './ui/toast';
+import { IconAgent, IconTask, IconFlow, IconResource } from './IndigoIcons';
+import { NotificationCenter } from './notification-center';
+import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
+import { Popover } from './ui';
+import { userSkillsApi, type SessionFeedbackItem } from '../services/user-skills-api';
 import {
   sessionApi, sessionKeys, type Session, type MessageRecord, type FileRef, getFileId,
 } from '../services/session-api';
-import { agentApi, agentKeys } from '../services/agent-api';
-import { modelApi, modelKeys } from '../services/model-api';
+import { agentApi, agentKeys, type DoneTimelineEntry, type ThinkingLevel } from '../services/agent-api';
 import { toStudioAgent } from '../services/adapters';
 import { getFileBlob, downloadFile as downloadFileById } from '../services/file-api';
 import { parseSSEStream } from '../lib/sse-parser';
+import { formatFileSize } from '../lib/file-preview';
+import { formatTimeFull } from '../lib/formatTime';
+import { countZi, truncateByZi } from '../lib/text-stats';
 import { SessionFilesPanel, type SessionFilesPanelHandle } from './SessionFilesPanel';
+import AvatarRender from './AvatarRender';
 import { Markdown } from './Markdown';
 import { detectPreviewKind } from './FilePreview';
 import { FilePreviewModal } from './FilePreviewModal';
 import { WorkflowTaskCard, parseTaskCreated } from './WorkflowTaskCard';
 import WorkflowProposalCard from './workflow-proposal-card';
-import { ClarificationFormCard, type ClarificationField } from './clarification-form-card';
+import {
+  ClarificationFormCard,
+  DISMISSED_CLARIFICATION_TEXT,
+  type ClarificationField,
+} from './clarification-form-card';
+import { voiceConfigApi, voiceConfigKeys } from '../services/voice-config-api';
+
+// 思考档位元数据：label=档位文字，color=强度色（信号色 token，明暗主题自适应；
+// off=灰 / low=绿 / medium=黄 / high=橙红）。
+import { ActivityGroup, StreamingDots } from './chat/ActivityGroup';
+import { ChatAttachmentCard } from './chat/ChatAttachmentCard';
+import { Composer } from './chat/Composer';
+import { ChatSidebar } from './chat/ChatSidebar';
+import { MessageList } from './chat/MessageList';
+import { useModelLabels } from './chat/useModelLabels';
+import { ArtifactsPanel } from './chat/ArtifactsPanel';
+import { EmptySession } from './chat/EmptySession';
+import { SessionHeader } from './chat/SessionHeader';
+import { userMessageToDisplay, agentMessageToDisplay, doneTimelineToEntries, formatSessionTime, isInterruptTool, parseOutputAttachments, extractLatestTodos } from './chat/message-utils';
 
 interface ChatHomepageProps {
   /** Studio agents already adapted to the view model; if absent we fetch. */
   agents?: Agent[];
   theme?: 'light' | 'dark';
+  /** 固定 agent 模式：会话列表按该 agent 过滤，点 + 直通新建会话（不弹选择框）。 */
+  fixedAgentId?: string;
+  /** 侧栏功能项点击后跳转 App tab。 */
+  onNavigate?: (tab: string) => void;
+  /** App 下发的权限过滤导航项（含实时计数）：功能 4 项与「··· 更多」菜单由此派生。 */
+  navItems?: { id: string; label: string; badge?: string }[];
+  /** 当前激活的 App tab（非聊天页面态用于功能项选中高亮）。 */
+  activeId?: string;
+  /** 非聊天路由的右侧内容（license 条 + 页面 stage）；null = 渲染聊天面板。
+   *  本组件是全局壳层：侧栏在任何页面都常驻不变，只有右侧区域切换。 */
+  activePage?: ReactNode;
+  /** 侧栏头像下拉：登出（App 层吊销 token 并跳登录页）。 */
+  onLogout?: () => void;
+  /** 用户名首字（侧栏底部头像）。 */
+  userInitial?: string;
+  /** 用户名（底部用户条展示）。 */
+  username?: string;
+  /** 通知点击跳转任务详情（App 层切换看板+打开详情）。 */
+  onNavigateTask?: (taskId: string) => void;
 }
 
-/** Convert a stored agent message + its timeline into display Messages. */
-/**
- * 从工具结果文本里解析 agent 写出的 output 文件路径。
- * write_to_output 返回形如 "Successfully wrote 123 bytes to output/report.png"，
- * 路径相对 output/，即 sessionApi.previewFile 的 filePath 入参，无需二次转换。
- * 也可命中 "output/xxx" 字面量（agent 在 markdown 链接里引用产物时）。
- * 返回去重后的 ChatAttachment[]（source='output'）。
- */
-const OUTPUT_PATH_RE = /\boutput\/([^\s"'<>)\\]+\.[A-Za-z0-9]+)/g;
-export function parseOutputAttachments(text: string): ChatAttachment[] {
-  if (!text) return [];
-  const seen = new Set<string>();
-  const out: ChatAttachment[] = [];
-  for (const match of text.matchAll(OUTPUT_PATH_RE)) {
-    const rel = match[1]; // 相对 output/ 的路径
-    if (seen.has(rel)) continue;
-    seen.add(rel);
-    out.push({
-      source: 'output',
-      ref: rel,
-      name: rel.split('/').pop() || rel,
-    });
-  }
-  return out;
-}
+/** 「更改」菜单条目图标（与 App NAV_ITEMS 同款 lucide） */
 
-/** Convert a persisted backend agent MessageRecord into a single studio
- *  Message whose `timeline` carries text/tool/thinking/error entries in
- *  chronological order (mirrors frontend historyEntryToTimeline). Tool_call
- *  + tool_result are merged into one tool entry; an unanswered
- *  ask_clarification/confirm_workflow tool_call stays interactive
- *  (isInterrupted). Output-file attachments parsed from tool results are
- *  attached to the message. */
-function agentMessageToDisplay(rec: MessageRecord, agentName: string, avatar: string): Message {
-  const timeline: TimelineEntry[] = [];
-  // Map tool_name → index of the last pending tool_call entry (for merging
-  // the matching tool_result).
-  const pendingToolCalls = new Map<string, number>();
-  const outputAtts: ChatAttachment[] = [];
-  let isInterrupted = false;
+/** 「更改」菜单条目图标（与 App NAV_ITEMS 同款 lucide） */
 
-  for (let i = 0; i < (rec.timeline_entries ?? []).length; i++) {
-    const entry = (rec.timeline_entries ?? [])[i];
-    if (entry.type === 'text' || entry.type === 'final_answer') {
-      const t = (entry.content ?? '').trim();
-      if (t) timeline.push({ id: `${rec._id}-text-${i}`, type: 'text', content: t });
-    } else if (entry.type === 'thinking') {
-      timeline.push({ id: `${rec._id}-think-${i}`, type: 'thinking', content: entry.content ?? '' });
-    } else if ((entry.type as string) === 'error') {
-      timeline.push({ id: `${rec._id}-err-${i}`, type: 'error', content: `❌ ${entry.content || '执行出错'}` });
-    } else if (entry.type === 'tool_call' || entry.type === 'tool') {
-      const name = entry.tool_name ?? '';
-      // tool entry (already merged by backend) or tool_call (need merge).
-      const isError =
-        entry.type === 'tool' &&
-        typeof entry.content === 'string' &&
-        /\b(error|fail)/i.test(entry.content);
-      const isInterruptTool = name === 'ask_clarification' || name === 'confirm_workflow';
-      const idx = timeline.push({
-        id: `${rec._id}-tool-${name}-${i}`,
-        type: 'tool',
-        content: '',
-        toolName: name,
-        args: entry.args,
-        toolStatus: isInterruptTool
-          ? 'success'
-          : entry.type === 'tool'
-            ? (isError ? 'error' : 'success')
-            : 'running',
-        result: entry.type === 'tool' ? entry.content : undefined,
-      }) - 1;
-      if (entry.type === 'tool_call' && name) pendingToolCalls.set(name, idx);
-      // 收集 output 产物。
-      if (entry.type === 'tool' && typeof entry.content === 'string') {
-        outputAtts.push(...parseOutputAttachments(entry.content));
-      }
-    } else if (entry.type === 'tool_result') {
-      const name = entry.tool_name ?? '';
-      // 优先用后端的 status 字段判错，回退正则。
-      const isError =
-        entry.status === 'error' ||
-        (typeof entry.content === 'string' && /\b(error|fail)/i.test(entry.content));
-      const pendingIdx = name ? pendingToolCalls.get(name) : undefined;
-      if (pendingIdx !== undefined && timeline[pendingIdx]) {
-        timeline[pendingIdx] = {
-          ...timeline[pendingIdx],
-          result: entry.content ?? '',
-          toolStatus: isError ? 'error' : 'success',
-        };
-        pendingToolCalls.delete(name);
-      } else {
-        timeline.push({
-          id: `${rec._id}-tool-${name}-${i}`,
-          type: 'tool',
-          content: '',
-          toolName: name,
-          result: entry.content ?? '',
-          toolStatus: isError ? 'error' : 'success',
-        });
-      }
-      if (typeof entry.content === 'string') {
-        outputAtts.push(...parseOutputAttachments(entry.content));
-      }
-    }
-    // tool_call_start / interrupt are transient — skip in history.
-  }
-
-  // 未答的 ask_clarification/confirm_workflow（tool_call 无 tool_result）→ 中断态。
-  for (const e of timeline) {
-    if (
-      e.type === 'tool' &&
-      (e.toolName === 'ask_clarification' || e.toolName === 'confirm_workflow') &&
-      !e.result
-    ) {
-      isInterrupted = true;
-      break;
-    }
-  }
-
-  const dedupOutput = outputAtts.filter(
-    (a, i, arr) => arr.findIndex((b) => b.ref === a.ref) === i,
-  );
-
-  return {
-    id: rec._id,
-    senderName: agentName,
-    avatar,
-    role: 'agent',
-    content: '',
-    timestamp: new Date(rec.created_at).toLocaleString(),
-    timeline: timeline.length > 0 ? timeline : undefined,
-    isInterrupted,
-    attachment: fileRefToAttachment(rec.files?.[0]),
-    attachments: dedupOutput.length > 0 ? dedupOutput : undefined,
-    usage: rec.token_usage,
-  };
-}
-
-function fileRefToAttachment(file?: FileRef): Message['attachment'] | undefined {
-  if (!file) return undefined;
-  const name = file.name;
-  const mime = file.mime_type ?? '';
-  const type: Message['attachment']['type'] = mime.startsWith('image/')
-    ? 'image'
-    : mime.startsWith('video/')
-      ? 'video'
-      : mime.includes('markdown') || name.endsWith('.md')
-        ? 'markdown'
-        : 'code';
-  return { name, type, content: file.storage_key || name };
-}
-
-/** 机器人头像：默认 emoji 用 AFLogo.png，自定义 emoji 原样展示（后续再优化）。
- *  `DEFAULT_AVATAR_EMOJI` 与 services/adapters.ts 的 DEFAULT_AGENT_AVATAR 保持一致。 */
-const DEFAULT_AVATAR_EMOJI = '🤖';
-function BotAvatar({ avatar, className }: { avatar?: string; className?: string }) {
-  if (!avatar || avatar === DEFAULT_AVATAR_EMOJI) {
-    return (
-      <img
-        src="/AFLogo.png"
-        alt="bot"
-        className={`object-contain select-none ${className ?? ''}`}
-        draggable={false}
-      />
-    );
-  }
-  return <span className={`leading-none ${className ?? ''}`}>{avatar}</span>;
-}
-
-/* ─── 对话内附件预览（用户上传 + agent 产出统一渲染） ─── */
-
-/** 按 source 取 blob：upload 走 FileRef.id，output 走 session output 路径。 */
-async function fetchAttachmentBlob(att: ChatAttachment, sessionId: string | null): Promise<Blob> {
-  if (att.source === 'upload') {
-    return getFileBlob(att.ref);
-  }
-  if (!sessionId) throw new Error('会话未加载，无法预览产出文件');
-  const { blob } = await sessionApi.previewFile(sessionId, att.ref);
-  return blob;
-}
-
-/** 下载附件：upload 用 file-api（<a download>），output 用 sessionApi.downloadFile。 */
-async function downloadAttachment(att: ChatAttachment, sessionId: string | null): Promise<void> {
-  if (att.source === 'upload') {
-    await downloadFileById(att.ref, att.name);
-    return;
-  }
-  if (!sessionId) throw new Error('会话未加载，无法下载产出文件');
-  await sessionApi.downloadFile(sessionId, att.ref);
-}
-
-/** 字节数格式化（与 SessionFilesPanel 的 formatFileSize 一致）。 */
-function formatBytes(bytes?: number): string {
-  if (!bytes) return '';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  const val = bytes / Math.pow(1024, i);
-  return `${val < 10 ? val.toFixed(1) : Math.round(val)} ${units[i]}`;
-}
-
-/**
- * 单个附件的内联展示：图片懒加载缩略图直显，其余类型显示文件卡片。
- * 点击图片或「预览」打开 FilePreviewModal（复用，支持缩放/Esc/富渲染/下载）。
- * 需要父级传入 sessionId（output 来源取数依赖）。
- */
-function ChatAttachmentCard({
-  att,
-  sessionId,
-}: {
-  att: ChatAttachment;
-  sessionId: string | null;
-}) {
-  const kind = detectPreviewKind(att.name, att.mime_type);
-  const isImage = kind === 'image';
-
-  // 图片缩略图 blob（懒加载，卸载时回收 objectURL）
-  const [thumbUrl, setThumbUrl] = useState<string>();
-  const [thumbError, setThumbError] = useState(false);
-  const [loadingThumb, setLoadingThumb] = useState(isImage);
-
-  // 弹窗预览态：打开时按需拉取并按类型喂给 FilePreviewModal
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewText, setPreviewText] = useState<string>();
-  const [previewImageUrl, setPreviewImageUrl] = useState<string>();
-
-  // 图片缩略图：挂载即拉一次（output 图片同样从 blob 取）
-  useEffect(() => {
-    if (!isImage) return;
-    let url: string | undefined;
-    let cancelled = false;
-    (async () => {
-      try {
-        const blob = await fetchAttachmentBlob(att, sessionId);
-        if (cancelled) return;
-        url = URL.createObjectURL(blob);
-        setThumbUrl(url);
-      } catch {
-        if (!cancelled) setThumbError(true);
-      } finally {
-        if (!cancelled) setLoadingThumb(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [att, sessionId, isImage]);
-
-  // 打开弹窗预览：按 detectPreviewKind 决定喂 text 还是 imageUrl；二进制直接走下载
-  const openPreview = async () => {
-    if (kind === 'binary') {
-      // 不可预览：直接下载
-      try {
-        await downloadAttachment(att, sessionId);
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-    setPreviewOpen(true);
-    setPreviewLoading(true);
-    try {
-      const blob = await fetchAttachmentBlob(att, sessionId);
-      if (kind === 'image') {
-        setPreviewImageUrl(URL.createObjectURL(blob));
-        setPreviewText(undefined);
-      } else {
-        setPreviewText(await blob.text());
-        setPreviewImageUrl(undefined);
-      }
-    } catch {
-      // 拉取失败：留空，FilePreview 会渲染占位
-    } finally {
-      setPreviewLoading(false);
-    }
-  };
-
-  // 关闭弹窗时回收 imageUrl（text 不需要回收）
-  const closePreview = () => {
-    if (previewImageUrl) URL.revokeObjectURL(previewImageUrl);
-    setPreviewImageUrl(undefined);
-    setPreviewText(undefined);
-    setPreviewOpen(false);
-  };
-
-  // ── 图片：缩略图直显（可点击放大） ──
-  if (isImage) {
-    return (
-      <>
-        <button
-          type="button"
-          onClick={openPreview}
-          className="relative rounded-lg overflow-hidden border border-[#27272a] bg-[#121214] hover:border-indigo-500/50 transition-colors cursor-pointer block"
-          title={att.name}
-        >
-          {loadingThumb ? (
-            <div className="w-48 h-32 flex items-center justify-center text-[#71717a]">
-              <Loader2 className="w-4 h-4 animate-spin" />
-            </div>
-          ) : thumbError ? (
-            <div className="w-48 h-32 flex flex-col items-center justify-center text-[#71717a] gap-1 px-2">
-              <ImageIcon className="w-5 h-5" />
-              <span className="text-[10px] truncate max-w-full">{att.name}</span>
-            </div>
-          ) : (
-            thumbUrl && (
-              <img
-                src={thumbUrl}
-                alt={att.name}
-                className="max-h-48 max-w-full object-contain block"
-                draggable={false}
-              />
-            )
-          )}
-        </button>
-        <FilePreviewModal
-          open={previewOpen}
-          filename={att.name}
-          mime={att.mime_type}
-          imageUrl={previewImageUrl}
-          text={previewText}
-          onClose={closePreview}
-          onDownload={() => downloadAttachment(att, sessionId)}
-        />
-      </>
-    );
-  }
-
-  // ── 非图片：文件卡片（名称 + 类型徽标 + 预览/下载） ──
-  return (
-    <>
-      <div className="flex items-center gap-2.5 w-72 px-3 py-2.5 rounded-lg border border-[#27272a] bg-[#18181b] hover:border-indigo-500/40 transition-colors group">
-        <div className="w-8 h-8 rounded-md bg-[#121214] border border-[#27272a] flex items-center justify-center shrink-0">
-          <FileText className="w-4 h-4 text-indigo-400" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <p className="text-[11px] font-semibold text-slate-200 truncate" title={att.name}>
-            {att.name}
-          </p>
-          <p className="text-[9px] text-[#71717a] font-mono uppercase">
-            {att.mime_type || kind}
-            {att.size ? ` · ${formatBytes(att.size)}` : ''}
-          </p>
-        </div>
-        {kind === 'binary' ? (
-          <button
-            type="button"
-            onClick={() => downloadAttachment(att, sessionId)}
-            title="下载"
-            className="p-1.5 text-[#71717a] hover:text-indigo-400 cursor-pointer transition-colors shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={openPreview}
-            title="预览"
-            className="p-1.5 text-[#71717a] hover:text-indigo-400 cursor-pointer transition-colors shrink-0"
-          >
-            <FileCode className="w-3.5 h-3.5" />
-          </button>
-        )}
-      </div>
-      <FilePreviewModal
-        open={previewOpen}
-        filename={att.name}
-        mime={att.mime_type}
-        text={previewText}
-        imageUrl={previewImageUrl}
-        onClose={closePreview}
-        onDownload={() => downloadAttachment(att, sessionId)}
-      />
-      {previewLoading && previewOpen && null}
-    </>
-  );
-}
-
-function userMessageToDisplay(rec: MessageRecord): Message {
-  // 全部附件（非仅首个）映射成可预览 ChatAttachment；source='upload' 走 getFileBlob(id)
-  const attachments: ChatAttachment[] | undefined =
-    rec.files && rec.files.length > 0
-      ? rec.files.map((f) => ({
-          source: 'upload' as const,
-          ref: getFileId(f),
-          name: f.name,
-          mime_type: f.mime_type,
-          size: f.size,
-        }))
-      : undefined;
-  return {
-    id: rec._id,
-    senderName: '我',
-    avatar: '👩‍💼',
-    role: 'user',
-    content: rec.content,
-    timestamp: new Date(rec.created_at).toLocaleString(),
-    attachment: fileRefToAttachment(rec.files?.[0]),
-    attachments,
-  };
-}
-
-export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepageProps) {
+export function ChatHomepage({ agents: agentsProp, theme = 'dark', fixedAgentId,
+                               onNavigate, navItems, activeId, activePage, onLogout, userInitial, username, onNavigateTask }: ChatHomepageProps) {
   const qc = useQueryClient();
 
   // ── Agents (fallback fetch if not passed in) ──
@@ -445,53 +95,208 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
     agentsProp && agentsProp.length > 0
       ? agentsProp
       : (agentsData?.items ?? []).map(toStudioAgent);
-
-  // ── Models: build an id → name map so the chat header / input box can show
-  // the human-readable model name instead of the raw "model_..." id. ──
-  const { data: modelsData } = useQuery({
-    queryKey: modelKeys.list({ page_size: 100 }),
-    queryFn: () => modelApi.list({ page_size: 100 }),
-    staleTime: 60_000,
-  });
-  const modelNameById = new Map(
-    (modelsData?.items ?? []).map((m) => [m.id, m.name]),
+  // 草稿预览入口：含草稿的 agent 派生「· 草稿」影子条目——显式区分
+  // 测试（草稿行为）与使用（稳定线上版），正常使用者不会被卷进未发布修改。
+  const pickerAgents: Agent[] = useMemo(
+    () => agents.flatMap((a) =>
+      a.hasDraft ? [a, { ...a, name: `${a.name} · 草稿`, draftPreview: true }] : [a],
+    ),
+    [agents],
   );
-  const modelLabel = (id?: string) => (id ? (modelNameById.get(id) ?? id) : 'Auto');
+  // `agents` is recomputed (new array ref) on every render via .map(), so it
+  // must NOT be a dependency of the history-loading effect — otherwise that
+  // effect re-fires mid-stream and wipes the optimistic first message. Keep a
+  // ref so the effect can read the latest agent name/avatar without re-running.
+  const agentsRef = useRef<Agent[]>(agents);
+  agentsRef.current = agents;
+
+  const { modelLabel } = useModelLabels();
+
+  // 空白新对话态选中的执行者对象（可能是「· 草稿」影子条目，含 draftPreview 标记）
+  const [draftAgentSel, setDraftAgentSel] = useState<Agent | null>(null);
+  const { data: voiceStatus } = useQuery({
+    queryKey: voiceConfigKeys.status,
+    queryFn: voiceConfigApi.status,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const voiceConfigured = voiceStatus?.configured === true;
 
   // ── Sessions list ──
+  // 当前对话对象的意图态：尚未有会话（空白新对话）时指向目标 agent。
+  // 切换 agent 只设置此值，首次发送消息时才真正创建会话。
+  const [draftAgentId, setDraftAgentId] = useState<string | null>(null);
+  // agents 首次加载后默认与第一个 agent 对话（固定 agent 模式则固定为该 agent），
+  // 会话列表从一开始就按 agent 过滤，不混入其他 agent 的对话。
+  useEffect(() => {
+    if (draftAgentId === null && agents.length > 0) {
+      setDraftAgentId(fixedAgentId ?? agents[0].id);
+    }
+  }, [agents, draftAgentId, fixedAgentId]);
+
+  // 会话列表始终按当前对话对象过滤（固定 agent 模式优先），不混入其他 agent 的对话。
+  const filterAgentId = fixedAgentId ?? draftAgentId;
   const { data: sessionsData, isLoading: sessionsLoading } = useQuery({
-    queryKey: sessionKeys.lists(),
-    queryFn: () => sessionApi.list({ page: 1, page_size: 50 }),
+    queryKey: filterAgentId ? sessionKeys.list({ agent_id: filterAgentId }) : sessionKeys.lists(),
+    queryFn: () =>
+      sessionApi.list({
+        page: 1,
+        page_size: 50,
+        ...(filterAgentId ? { agent_id: filterAgentId } : {}),
+      }),
     staleTime: 15_000,
   });
   const sessions: Session[] = sessionsData?.items ?? [];
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [showDropdown, setShowDropdown] = useState(false);
-  const [showAgentSelectModal, setShowAgentSelectModal] = useState(false);
+  // 空白态发送时新创建的会话 id：流式期间不绑定 activeSessionId（避免消息加载
+  // effect 清空流式占位），done/流终止时再绑定并加载权威数据。
+  const createdSessionIdRef = useRef<string | null>(null);
+  // 已创建但尚未绑定（流结束才 setActiveSessionId）的新会话 id：仅供侧栏
+  // 高亮兜底——发送时侧栏条目立即出现且选中，输出结束不发生"灰→亮"跳变
+  const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
+  // 前端记录的工具耗时（toolCallId → 时间）：落库 timeline 无时间戳，而消息加载
+  // effect 会先清空 liveMessages 再拉取，state 途径取不到——用 ref 跨阶段兜底。
+  const toolTimesRef = useRef(new Map<string, { startedAt?: number; endedAt?: number }>());
+
+  // ── 消息级反馈（§8.2 v2）：会话各轮投票态，流结束/切会话时刷新 ──
+  const [feedbackTick, setFeedbackTick] = useState(0);
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, SessionFeedbackItem>>({});
+  useEffect(() => {
+    if (!activeSessionId) return;
+    let cancelled = false;
+    userSkillsApi.sessionFeedback(activeSessionId)
+      .then((items) => {
+        if (cancelled) return;
+        const map: Record<string, SessionFeedbackItem> = {};
+        for (const it of items) map[it.request_id] = it;
+        setFeedbackMap(map);
+      })
+      .catch(() => { /* 端点不可用（旧后端）——静默 */ });
+    return () => { cancelled = true; };
+  }, [activeSessionId, feedbackTick]);
+
+  const handleVoteMessage = useCallback(async (requestId: string, value: 1 | -1) => {
+    if (!activeSessionId) return;
+    const current = feedbackMap[requestId]?.value ?? 0;
+    if (current === value) return;  // 同向已投——no-op
+    try {
+      await userSkillsApi.voteMessage(activeSessionId, requestId, value);
+      setFeedbackMap((prev) => ({
+        ...prev,
+        [requestId]: { ...(prev[requestId] ?? { request_id: requestId, value: 0, skills: [] }), value },
+      }));
+    } catch {
+      // 投票失败静默——不打断对话
+    }
+  }, [activeSessionId, feedbackMap]);
+
+  // 侧栏「··· 更多」下拉（收纳非核心功能入口，权限过滤自 navItems）
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  // ── 图钉固定导航（设计稿 sidebar-more.html）：固定项追加在主功能之后，localStorage 持久化 ──
+  const [pinnedNav, setPinnedNav] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('agentflow_pinned_nav') ?? '[]') } catch { return [] }
+  })
+  useEffect(() => {
+    localStorage.setItem('agentflow_pinned_nav', JSON.stringify(pinnedNav))
+  }, [pinnedNav])
+  const togglePin = (id: string) =>
+    setPinnedNav((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  // 侧栏底部头像下拉（个人设置 / 登出）：点击外部关闭
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    // 注意：本文件已从 react 导入 MouseEvent 类型，这里不能显式注解（会遮蔽 DOM 事件类型）
+    const handler = (e: globalThis.MouseEvent) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setUserMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, [userMenuOpen]);
+  /* ─── v3.2 可拉伸布局：会话列表宽 / 右侧功能区宽与开关 ─── */
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [sessW, setSessW] = useState(() => Number(localStorage.getItem('agentflow_chat_sess_w')) || 240);
+  const [panelOpen, setPanelOpen] = useState(() => localStorage.getItem('agentflow_chat_panel') === '1');
+  const [panelW, setPanelW] = useState(() => Number(localStorage.getItem('agentflow_chat_panel_w')) || 340);
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  /** 通用列宽拖拽：mousedown 起手，mousemove 连续回调，mouseup 收尾。 */
+  const startColDrag = (e: React.MouseEvent, onMove: (clientX: number) => void) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const move = (ev: globalThis.MouseEvent) => onMove(ev.clientX);
+    const up = () => {
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  };
   const [inputText, setInputText] = useState('');
+  const [inputMode, setInputMode] = useState<'text' | 'voice'>('text');
   const [isStreaming, setIsStreaming] = useState(false);
+  // 当前流式中的 agent 消息 id（文本/语音两路占位消息）——消息级"生成中"动效
+  // 的判据。不能用 msg.status 判：thinking final / tool_call_start 会把它清成
+  // undefined（避免工具期误显"思考中"），导致思考完成→正文生成、工具完成→
+  // 下一轮等空窗期失去执行中指示（用户分不清回答结束还是仍在等）。
+  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
   // Live messages for the active session (history + in-flight stream deltas).
   const [liveMessages, setLiveMessages] = useState<Message[]>([]);
+  // 顶栏任务清单：timeline 派生最新快照（流式 tool_call 写入 timeline 后自动更新，
+  // done 后 getDetail 重载自然接管——单数据源，无独立状态通道）。
+  const currentTodos = useMemo(() => extractLatestTodos(liveMessages), [liveMessages]);
+  const artifactCount = useMemo(
+    () => liveMessages.reduce((n, m) => n + (m.attachments?.length ?? 0), 0),
+    [liveMessages],
+  );
+
   const [streamError, setStreamError] = useState<string | null>(null);
   // Thinking mode toggle (enable_thinking execution param) + pending file attachments.
   // NOTE: pendingFiles holds raw File objects queued locally — the actual upload
   // happens inside handleSendMessage (before the stream fires), mirroring
   // frontend/src/components/chat-panel.tsx. This avoids the race where the text
   // prompt is sent before the file upload resolves.
-  const [enableThinking, setEnableThinking] = useState(true);
+  // 思考强度档位（thinking_level）：off=直答；low/medium/high 按厂商映射
+  // （o-series effort 直传 / Anthropic budget / Qwen·GLM 开关）。
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('medium');
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  // 聊天中切换模型 = 回写该 Agent 的 default_model（每请求现读 agent doc，
+  // 计划模式（plan_mode）：只调研不执行，agent 产出计划书卡片（propose_plan，
+  // 文档样式）待审批。批准后自动关闭；反馈/重新规划时保持开启。
+  // 刻意不持久化：计划模式是任务级开关而非会话偏好——刷新/切会话重置为
+  // 关（安全方向默认），可见性由常驻横幅承担（有横幅=开，无=关，零歧义）；
+  // 刷新后的反馈 resume 由服务端 checkpoint 推断兜底，不依赖本开关。
+  const [planMode, setPlanMode] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
   // Right-pane tab: 'chat' (messages) | 'files' (generated-file manager).
   const [rightTab, setRightTab] = useState<'chat' | 'files'>('chat');
 
   const messageEndRef = useRef<HTMLDivElement>(null);
+  // 对话滚动容器：贴底判定用（只有输出贴底时才自动跟随，见 isPinnedToBottom）。
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  // 每次消息更新【前】捕获的贴底状态：DOM 提交后据此决定是否跟随滚动。
+  // 不能在 effect 里现测——新内容撑高后距底必超阈值，守卫会永久脱锁，
+  // 表现为流式输出不再自动跟随（需手动滚动）。
+  const pinnedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // 输入框高度自适应：随内容增高（rows=2 起），超上限转内部滚动。
+  const inputTextareaRef = useRef<HTMLTextAreaElement>(null);
   const filesPanelRef = useRef<SessionFilesPanelHandle>(null);
+  const voiceAgentMsgIdRef = useRef<string | null>(null);
   // ask_clarification / confirm_workflow 中断态：SSE 收到 interrupt 或历史回填时
   // 记录对应的消息 id，使下一次发送走 /resume 而非 /stream（避免 agent 重复提问）。
   const pendingInterruptRef = useRef<{ toolMsgId: string } | null>(null);
+  // 流式回答中被切换走的会话：后端后台任务仍会跑完并把完整回答一次性落库。
+  // 记录这些 sessionId，切回时轮询 getDetail 直到 agent 回复落库后整体显示。
+  const pendingBackgroundSessionsRef = useRef<Set<string>>(new Set());
 
   // ── Timeline 流式渲染 refs（对齐 frontend chat-panel 的 RAF 批处理）──
   // 每个 text_delta 只进 buffer，一帧最多 setState 一次，保证平滑且多轮
@@ -502,6 +307,29 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
   const textEntryIdRef = useRef<string | null>(null);
   const textStartedRef = useRef(false);
 
+
+  /** 输出是否贴底（距底部 120px 内）。自动跟随滚动只在贴底时发生——
+   *  用户上翻阅读历史、或点开工具/思考详情时，即使 liveMessages 变化
+   *  （流式输出/展开收起）也不会把视口拽到底部。
+   *  注意：只允许在消息更新【前】调用（DOM 反映用户真实阅读位置），
+   *  更新后检测会把"单帧新增内容超 120px"误判为用户上翻。 */
+  const isPinnedToBottom = useCallback((): boolean => {
+    const el = chatScrollRef.current;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }, []);
+  // 用户是否上翻离开底部（显示「回到底部」浮标）
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  /** 统一的流式消息更新入口：更新前捕获贴底状态，滚动 effect 据此跟随。 */
+  const updateLiveMessages = useCallback(
+    (updater: Message[] | ((prev: Message[]) => Message[])) => {
+      pinnedRef.current = isPinnedToBottom();
+      setLiveMessages(updater);
+    },
+    [isPinnedToBottom],
+  );
+
   /** 把累积的 delta flush 进 agent 消息的 timeline（追加到当前 text entry 或新建）。 */
   const flushDelta = useCallback(() => {
     rafIdRef.current = null;
@@ -509,7 +337,7 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
     if (!buf) return;
     deltaBufferRef.current = null;
     const { agentMsgId, delta } = buf;
-    setLiveMessages((prev) =>
+    updateLiveMessages((prev) =>
       prev.map((m) => {
         if (m.id !== agentMsgId) return m;
         const tl = [...(m.timeline ?? [])];
@@ -537,8 +365,8 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
         return { ...m, timeline: tl };
       }),
     );
-    messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, []);
+    // 滚动统一交给 liveMessages 的 layout effect（依据更新前 pinnedRef）。
+  }, [updateLiveMessages]);
 
   /** 累积 text_delta 进 buffer，调度 RAF flush（一帧一次）。 */
   const appendDelta = useCallback(
@@ -552,84 +380,256 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
   );
 
   const activeSession = sessions.find((s) => s._id === activeSessionId) ?? null;
+  // 固定 agent 模式无会话时恒为该 agent；普通模式按 activeSession → draft → 首个。
+  // 源用 pickerAgents（含「· 草稿」影子条目）：新会话态选中的是影子对象（draftPreview
+  // 标记 → 首轮请求声明草稿预览）；旧会话按 id 命中本体，预览由 session 标记接管。
   const activeAgent =
-    agents.find((a) => a.id === activeSession?.agent_id) ?? agents[0] ?? null;
+    (activeSession
+      ? pickerAgents.find((a) => a.id === activeSession.agent_id)
+      : (draftAgentSel ?? pickerAgents.find((a) => a.id === draftAgentId))) ??
+    (fixedAgentId ? pickerAgents.find((a) => a.id === fixedAgentId) : null) ??
+    pickerAgents[0] ??
+    null;
+  // 当前会话是否为草稿预览会话（服务端标记，刷新/旧会话也延续）
+  const sessionPreview = !!activeSession?.preview_draft;
+  const voiceAvailable = voiceConfigured && activeAgent?.voiceEnabled === true;
+  // 语音按钮常显，tooltip 按不可用原因给出引导（未选 Agent / 服务未配置 / Agent 未开语音）
+  const voiceHint = !activeAgent
+    ? '选择 Agent 后可语音对话'
+    : !voiceConfigured
+      ? '语音服务未配置（设置 → 语音）'
+      : activeAgent.voiceEnabled
+        ? '切换到语音对话'
+        : '该 Agent 未开启语音能力（智能体编辑页可开启）';
 
-  // Auto-select first session once loaded.
   useEffect(() => {
-    if (!activeSessionId && sessions.length > 0) {
-      setActiveSessionId(sessions[0]._id);
+    if (inputMode === 'voice' && !voiceAvailable) setInputMode('text');
+  }, [inputMode, voiceAvailable]);
+  // ── 输入框 auto-grow ──
+  // 大量文本时输入框随内容增高（消息区 flex-1 min-h-0 自动让位），超过上限
+  // （160px ≈ 8 行）切换为内部滚动方便回看编辑；发送清空后缩回初始高度（空会话 rows=4 / 会话 rows=2）。
+  useEffect(() => {
+    const el = inputTextareaRef.current;
+    if (!el) return;
+    const maxHeight = 160;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, [inputText, activeSession]);
+
+
+  // Auto-select latest session once, on initial load only. 之后进入空白态
+  // （切 agent / 点 + 新对话）不再自动抓回旧会话——新对话就该是空 composer，
+  // 首次发送时才创建会话；想续旧会话从列表显式点入。
+  // 竞态守卫：等 filterAgentId 就绪才选中——draftAgentId 默认化前 query 可能
+  // 先送来全量列表，选中其他 agent 的会话会让 activeSession 游离在列表外。
+  const autoSelectedRef = useRef(false);
+  useEffect(() => {
+    if (!autoSelectedRef.current && !activeSessionId && filterAgentId && sessions.length > 0) {
+      const target = sessions.find((s) => s.agent_id === filterAgentId);
+      if (target) {
+        autoSelectedRef.current = true;
+        setActiveSessionId(target._id);
+      }
     }
-  }, [sessions, activeSessionId]);
+  }, [sessions, activeSessionId, filterAgentId]);
 
   // Load messages when the active session changes.
+  // NOTE: depends on `activeSessionId` only. `agents` is recomputed (new array
+  // ref) on every render, so listing it as a dependency would re-fire this
+  // effect mid-stream and wipe the optimistic first message. Read it via
+  // agentsRef instead. Likewise guard against re-entry while a stream is live.
+  // Load messages when the active session changes. NOTE: depends on `activeSessionId`
+  // only — `agents` is a fresh array every render, listing it would re-fire mid-stream
+  // and wipe the optimistic first message; read it via agentsRef instead. There is NO
+  // streaming guard here: switching sessions mid-stream is the legitimate trigger, and
+  // handleSelectSession aborts the in-flight stream first so this load takes over.
   useEffect(() => {
     let cancelled = false;
-    if (!activeSessionId) {
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const sid = activeSessionId;
+    if (!sid) {
       setLiveMessages([]);
+      pinnedRef.current = true;
       return;
     }
-    setLiveMessages([]);
+    // 不预清空：保留旧内容直到落库数据就绪一次性替换（stale-while-revalidate
+    // 的 UI 等价物）——"清空→白屏等待→回填"的高度两次跳变才是闪/抖的来源。
+    // 切换会话的旧请求不写回由上方 cancelled 守卫保证；新会话绑定场景 prev
+    // 即刚流完的消息，替换时同位置同角色沿用原 id（见 load 内配对），原地更新。
+    // 会话切换/清空后回到贴底初始态：加载完成即定位到最新消息。
+    pinnedRef.current = true;
     setStreamError(null);
-    sessionApi
-      .getDetail(activeSessionId)
-      .then((detail) => {
-        if (cancelled) return;
-        const mapped: Message[] = [];
-        for (const rec of detail.messages) {
-          if (rec.role === 'user') mapped.push(userMessageToDisplay(rec));
-          else {
-            const agent = agents.find((a) => a.id === detail.session.agent_id);
-            mapped.push(
-              agentMessageToDisplay(rec, agent?.name ?? 'Agent', agent?.avatar ?? '🤖'),
-            );
+
+    // Session switched away mid-stream: the backend asyncio task keeps running and
+    // persists the full reply once finished. Poll getDetail until the agent reply
+    // lands (messages end with role==='agent' — normal/interrupt/error turns all
+    // produce one) or the timeout elapses, then render in one shot.
+    const pollStartedAt = Date.now();
+    const POLL_INTERVAL = 1500;
+    const POLL_TIMEOUT = 90000;
+
+    const load = () => {
+      sessionApi
+        .getDetail(sid)
+        .then((detail) => {
+          if (cancelled) return;
+          const mapped: Message[] = [];
+          for (const rec of detail.messages) {
+            if (rec.role === 'user') mapped.push(userMessageToDisplay(rec));
+            else {
+              const agent = agentsRef.current.find((a) => a.id === detail.session.agent_id);
+              mapped.push(
+                agentMessageToDisplay(rec, agent?.name ?? 'Agent', agent?.avatar ?? ''),
+              );
+            }
           }
-        }
-        setLiveMessages(mapped);
-        // 检测未答的 interrupt（ask_clarification/confirm_workflow）：页面跳转后
-        // SSE 中断导致 pendingInterruptRef 丢失，从历史恢复，使下次发送走 /resume。
-        const pending = [...mapped].reverse().find((m) => m.isInterrupted);
-        if (pending) pendingInterruptRef.current = { toolMsgId: pending.id };
-      })
-      .catch((e) => {
-        if (!cancelled) setStreamError(`加载会话失败：${(e as Error).message}`);
-      });
+          // 会话加载完成回到贴底：最新消息就在底部。
+          pinnedRef.current = true;
+          setLiveMessages((prev) => {
+            // 位置+角色配对沿用流式占位 id：落库 rec._id 替换占位 id 会让
+            // 全列表 MessageItem key 变化 → 重挂载 → animate-fade-in 重播 +
+            // ActivityGroup open 状态归零（最后一段组被打回收起态塌缩）
+            // = done 绑定会话后整页闪一下。沿用旧 id 时 React 按 key 原地
+            // 更新，数据仍是权威落库内容。
+            const paired =
+              prev.length > 0
+                ? mapped.map((m, i) => {
+                    const old = prev[i];
+                    return old && old.role === m.role ? { ...m, id: old.id } : m;
+                  })
+                : mapped;
+            // 落库 timeline 无工具耗时：从 ref 里把前端记录的 startedAt/endedAt
+            // 按 toolCallId 回填（否则收起态组头的执行耗时会闪一下就消失——
+            // state 途径取不到流式数据，只能靠 ref 跨阶段兜底）。
+            const times = toolTimesRef.current;
+            const filled = !times.size
+              ? paired
+              : paired.map((m) =>
+                  m.timeline?.some((e) => e.type === 'tool' && e.toolCallId && times.has(e.toolCallId))
+                    ? {
+                        ...m,
+                        timeline: m.timeline.map((e) =>
+                          e.type === 'tool' && e.toolCallId && times.has(e.toolCallId)
+                            ? { ...e, ...times.get(e.toolCallId) }
+                            : e,
+                        ),
+                      }
+                    : m,
+                );
+            // 检测未答的 interrupt（ask_clarification/confirm_workflow）：页面跳转后
+            // SSE 中断导致 pendingInterruptRef 丢失，从历史恢复（与渲染列表同 id），
+            // 使下次发送走 /resume。赋值幂等，updater 双跑（StrictMode）无副作用。
+            const pending = [...filled].reverse().find((m) => m.isInterrupted);
+            if (pending) pendingInterruptRef.current = { toolMsgId: pending.id };
+            return filled;
+          });
+
+          if (pendingBackgroundSessionsRef.current.has(sid)) {
+            const lastIsAgent =
+              detail.messages.length > 0 &&
+              detail.messages[detail.messages.length - 1].role === 'agent';
+            if (lastIsAgent) {
+              // 后端已落库完整回答，停止轮询。
+              pendingBackgroundSessionsRef.current.delete(sid);
+            } else if (Date.now() - pollStartedAt < POLL_TIMEOUT) {
+              pollTimer = setTimeout(load, POLL_INTERVAL);
+            } else {
+              // 超时仍未落库（后端异常），放弃轮询。
+              pendingBackgroundSessionsRef.current.delete(sid);
+            }
+          }
+        })
+        .catch((e) => {
+          if (cancelled) return;
+          // 会话已被删除（404 / “不存在”）：静默回到空状态，不弹报错横幅。
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          const msg = (e as Error).message ?? '';
+          if (status === 404 || /不存在|not found/i.test(msg)) {
+            // 列表缓存可能仍含已删除条目（点击后详情 404）——静默回欢迎页
+            // 会让用户莫名其妙；明确提示 + 刷新列表剔除死条目。
+            toast.error('会话不存在或已被删除');
+            qc.invalidateQueries({ queryKey: sessionKeys.lists() });
+            setActiveSessionId(null);
+            setLiveMessages([]);
+            pinnedRef.current = true;
+            pendingBackgroundSessionsRef.current.delete(sid);
+            return;
+          }
+          setStreamError(`加载会话失败：${msg}`);
+        });
+    };
+    load();
+
     return () => {
       cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
     };
-  }, [activeSessionId, agents]);
+  }, [activeSessionId]);
 
-  useEffect(() => {
-    messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  // 贴底时跟随滚动（流式输出/展开收起）。依据 pinnedRef（更新前捕获）而非现测
+  // 几何距离——新内容渲染后距底必超阈值，现测会把内容增长误判为用户上翻，
+  // 守卫永久脱锁导致流式输出不再跟随。瞬时跳底（paint 前）避免 smooth 动画
+  // 在高频 delta 下被打断、滞后累积。
+  useLayoutEffect(() => {
+    if (!pinnedRef.current) return;
+    const el = chatScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    else messageEndRef.current?.scrollIntoView();
+    // 跳底 = 回到最新：浮标必隐。兜底程序跳底后内容收缩时浏览器 clamp
+    // scrollTop 触发的 scroll 事件被上翻判定误读（收起动画期间高发）。
+    setShowJumpToBottom(false);
   }, [liveMessages]);
 
   const refreshSessions = useCallback(() => {
     qc.invalidateQueries({ queryKey: sessionKeys.lists() });
   }, [qc]);
 
-  const handleSelectSession = (id: string) => setActiveSessionId(id);
+  const handleSelectSession = (id: string) => {
+    setInputMode('text');
+    if (isStreaming && id !== activeSessionId) {
+      // 流式中切到别的会话：打断前端 SSE 渲染（后端后台任务不受影响，会继续跑完
+      // 落库）。标记原会话为"后台进行中"，以便切回时轮询 getDetail 拉取落库结果。
+      pendingBackgroundSessionsRef.current.add(activeSessionId);
+      abortRef.current?.abort();
+      setIsStreaming(false);
+    }
+    setActiveSessionId(id);
+    // 全局侧栏：从其它功能页点会话 → 回到聊天界面
+    onNavigate?.('chat');
+  };
 
   const handleDeleteSession = async (e: MouseEvent, id: string) => {
     e.stopPropagation();
     try {
       await sessionApi.remove(id);
-      if (activeSessionId === id) setActiveSessionId(null);
+      // 删除当前会话时，主动选中相邻的下一个仍存在的会话；一个都不剩则
+      // 置空进入空状态引导。不依赖自动选中 effect——它可能从尚未刷新的
+      // 列表缓存里挑回刚删的那个会话，触发 getDetail 404 报错。
+      if (activeSessionId === id) {
+        setInputMode('text');
+        const idx = sessions.findIndex((s) => s._id === id);
+        const remaining = sessions.filter((s) => s._id !== id);
+        const next = remaining[idx] ?? remaining[idx - 1] ?? null;
+        setActiveSessionId(next?._id ?? null);
+      }
       refreshSessions();
     } catch (err) {
       setStreamError(`删除会话失败：${(err as Error).message}`);
     }
   };
 
-  const handleStartNewWithAgent = async (agent: Agent) => {
-    try {
-      const sess = await sessionApi.create(agent.id, `${agent.name} 空间`);
-      setShowAgentSelectModal(false);
-      setShowDropdown(false);
-      refreshSessions();
-      setActiveSessionId(sess._id);
-    } catch (err) {
-      setStreamError(`创建会话失败：${(err as Error).message}`);
-    }
+  // 切换对话对象：只进入空白新对话态，不立即创建会话——首次发送时才真正
+  // 创建（见 handleSendMessage），避免用户未输入就在后端留下空会话。
+  const handleStartNewWithAgent = (agent: Agent) => {
+    setDraftAgentId(agent.id);
+    setDraftAgentSel(agent.draftPreview ? agent : null);
+    setActiveSessionId(null);
+    setPendingSessionId(null);
+    setInputMode('text');
+    setAgentMenuOpen(false);
+    // 全局侧栏：从其它功能页点「＋」→ 回到聊天界面空白新对话
+    onNavigate?.('chat');
   };
 
   /** Pick a file into the local queue (no network upload yet — that happens
@@ -643,14 +643,129 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
   };
 
   /** Send a message and consume the SSE stream into liveMessages. */
+  // 忽略待答的澄清/确认卡片：持久化忽略标记（后端合成 tool_result，刷新后
+  // 不复活），本地关闭卡片交互态并清 pending 路由——之后用户正常发送的
+  // 消息/附件走 /stream 新一轮（挂起的 interrupt 由后端新输入自然丢弃）。
+  const handleDismissInterrupt = async (msgId: string) => {
+    const sessionId = activeSessionId;
+    const agent = activeAgent;
+    if (!sessionId || !agent || isStreaming) return;
+    try {
+      await agentApi.dismissInterrupt(agent.id, sessionId);
+    } catch (err) {
+      setStreamError(`忽略失败：${(err as Error).message}`);
+      return;
+    }
+    updateLiveMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== msgId) return m;
+        // 把 timeline 里第一个未答的 interrupt tool entry 填上忽略标记。
+        let dismissed = false;
+        const tl = (m.timeline ?? []).map((e) => {
+          if (
+            !dismissed &&
+            e.type === 'tool' &&
+            isInterruptTool(e.toolName) &&
+            !e.result
+          ) {
+            dismissed = true;
+            return { ...e, result: DISMISSED_CLARIFICATION_TEXT };
+          }
+          return e;
+        });
+        return { ...m, isInterrupted: false, timeline: tl };
+      }),
+    );
+    if (pendingInterruptRef.current?.toolMsgId === msgId) {
+      pendingInterruptRef.current = null;
+    }
+  };
+
+  // 批准计划（零 LLM 成本）：写 PLAN.md + 合成 tool_result 终止挂起，
+  // 随后自动发送 kickoff 消息触发执行（新 run、全量工具、读 PLAN.md、
+  // 逐项对照验收标准）。编辑后的版本以传入 plan 为准落盘。
+  const handleApprovePlan = async (msgId: string, plan: string) => {
+    const sessionId = activeSessionId;
+    const agent = activeAgent;
+    if (!sessionId || !agent || isStreaming) return;
+    if (!plan.trim()) {
+      setStreamError('计划内容为空，无法批准');
+      return;
+    }
+    try {
+      await agentApi.approvePlan(agent.id, sessionId, plan);
+    } catch (err) {
+      setStreamError(`批准失败：${(err as Error).message}`);
+      return;
+    }
+    setPlanMode(false); // 执行轮 = 普通 chat 语义（全量工具）
+    if (pendingInterruptRef.current?.toolMsgId === msgId) {
+      pendingInterruptRef.current = null;
+    }
+    updateLiveMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== msgId) return m;
+        let answered = false;
+        const tl = (m.timeline ?? []).map((e) => {
+          if (!answered && e.type === 'tool' && e.toolName === 'propose_plan' && !e.result) {
+            answered = true;
+            return {
+              ...e,
+              result: '用户已批准该计划（全文已写入 workspace/PLAN.md）。',
+              toolStatus: 'success' as const,
+            };
+          }
+          return e;
+        });
+        return { ...m, isInterrupted: false, timeline: tl };
+      }),
+    );
+    // 批准即执行：kickoff 新一轮——指示读取 PLAN.md（抗压缩事实源）、
+    // 每步勾选、完成前逐项对照验收标准。
+    await handleSendMessage(
+      undefined,
+      '计划已获批准，全文见 workspace 的 PLAN.md。请先读取 PLAN.md，然后逐条按步骤执行；'
+        + '每完成一步将对应 checkbox 勾选为 [x]；全部完成后逐项对照「验收标准」核验，'
+        + '未通过的项目继续修复，全部通过再作总结。',
+    );
+  };
+
   const handleSendMessage = async (e?: FormEvent, overrideText?: string) => {
     e?.preventDefault();
-    const sessionId = activeSessionId;
     const agent = activeAgent;
     // Allow send with text only OR files only (matches legacy chat-panel.tsx).
     // overrideText 来自 ask_clarification 卡片的选项/内联回答（走 /resume）。
     const prompt = (overrideText ?? inputText).trim();
-    if ((!prompt && pendingFiles.length === 0) || !sessionId || !agent || isStreaming) return;
+    if ((!prompt && pendingFiles.length === 0) || !agent || isStreaming) return;
+    // 未配置默认模型的 Agent 不允许发起会话（后端无从选择 LLM）
+    if (!agent.model) {
+      toast.error(`「${agent.name}」未配置默认模型，请先在智能体编辑页选择模型`);
+      return;
+    }
+
+    // 空白新对话：首次发送时才真正创建会话（切 agent / 点 + 只进入空白态，
+    // 见 handleStartNewWithAgent）。resume 回答必在已有会话中，不受影响。
+    // 注意：创建后**不**立即 setActiveSessionId——那会触发消息加载 effect 清空
+    // liveMessages，占位气泡消失后所有 SSE 事件（prev.map 按 agentMsgId 匹配）
+    // 将静默丢失。改为流结束（done/finally）时绑定，见 createdSessionIdRef。
+    let sessionId = activeSessionId;
+    if (!sessionId) {
+      try {
+        // 传入用户输入作标题（截断规则与后端 add_message 的一致：30 字 + …）。
+        // 后端仅在标题为空时才从首条消息生成——直接带上真标题，侧栏创建
+        // 即显示最终标题，消除流结束后"标题回填"的两段式变化。
+        const sess = await sessionApi.create(agent.id, prompt.slice(0, 30) + (prompt.length > 30 ? '…' : ''));
+        sessionId = sess._id;
+        createdSessionIdRef.current = sess._id;
+        setPendingSessionId(sess._id);
+        // 发送即确定会话：侧栏立即出现新会话（不等流结束），契合"用户回车
+        // 即会话成立"的心智；activeSessionId 仍流结束绑定（绑定即触发加载）
+        refreshSessions();
+      } catch (err) {
+        setStreamError(`创建会话失败：${(err as Error).message}`);
+        return;
+      }
+    }
 
     setInputText('');
     setStreamError(null);
@@ -692,13 +807,9 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
       setPendingFiles([]);
     }
 
-    // If only files were attached with no text, the upload already persisted a
-    // FileRef; refresh the session/files panels and stop here.
-    if (!prompt) {
-      refreshSessions();
-      filesPanelRef.current?.refresh();
-      return;
-    }
+    // 仅附件无文本也继续执行（后端 ExecutionRequest 允许 input 为空但需
+    // 携带 file_ids）：图片多模态场景"只贴图不打字"是核心用法。
+    // userMsg.content 为空串时气泡只内联渲染附件。
 
     const userMsg: Message = {
       id: 'msg_user_' + Date.now(),
@@ -711,8 +822,16 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
       attachments: uploadedAttachments.length > 0 ? uploadedAttachments : undefined,
     };
 
-    // Placeholder agent bubble updated incrementally as deltas arrive.
-    const agentMsgId = 'msg_stream_' + Date.now();
+    // ── 是否走 /resume：pendingInterruptRef 已设置（SSE interrupt）或存在等待中的
+    // ask_clarification/confirm_workflow（页面跳转后从历史恢复）。回答注入对应卡片
+    // 作为结果，不再单独渲染用户气泡；下次走 resume 让 agent 继续而非重复提问。
+    const resumeMsgId =
+      pendingInterruptRef.current?.toolMsgId ??
+      [...liveMessages].reverse().find((m) => m.isInterrupted)?.id;
+    const isResume = !!resumeMsgId;
+    // resume：复用被挂起的原消息 id——回答后续输出续在原气泡（与后端
+    // append_to_last_agent 持久化同语义），不再新开输出栏。
+    const agentMsgId = isResume && resumeMsgId ? resumeMsgId : 'msg_stream_' + Date.now();
     const agentMsg: Message = {
       id: agentMsgId,
       senderName: agent.name,
@@ -733,15 +852,7 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
       rafIdRef.current = null;
     }
 
-    // ── 是否走 /resume：pendingInterruptRef 已设置（SSE interrupt）或存在等待中的
-    // ask_clarification/confirm_workflow（页面跳转后从历史恢复）。回答注入对应卡片
-    // 作为结果，不再单独渲染用户气泡；下次走 resume 让 agent 继续而非重复提问。
-    const resumeMsgId =
-      pendingInterruptRef.current?.toolMsgId ??
-      [...liveMessages].reverse().find((m) => m.isInterrupted)?.id;
-    const isResume = !!resumeMsgId;
-
-    setLiveMessages((prev) => {
+    updateLiveMessages((prev) => {
       if (isResume && resumeMsgId) {
         // 回答作为旧中断卡片的 timeline tool entry 的 result，关闭中断态；
         // 不渲染独立用户气泡。
@@ -754,7 +865,7 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
               if (
                 !answered &&
                 e.type === 'tool' &&
-                (e.toolName === 'ask_clarification' || e.toolName === 'confirm_workflow') &&
+                isInterruptTool(e.toolName) &&
                 !e.result
               ) {
                 answered = true;
@@ -763,13 +874,19 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
               return e;
             });
             return { ...m, isInterrupted: false, timeline: tl };
-          })
-          .concat(agentMsg);
+          });
       }
       return [...prev, userMsg, agentMsg];
     });
+    // 用户主动发消息 = 明确要看新回复：无条件恢复跟随（即使发送前在上翻），
+    // 避免整个流式过程都不跟随。跳底交给 useLayoutEffect 的瞬时 scrollTop
+    // 赋值——勿再用 smooth scrollIntoView：两者会抢 scrollTop，动画轨迹把
+    // 视口停在半路，scroll 事件误判"用户上翻"导致「回到最新」浮标闪现。
+    pinnedRef.current = true;
     pendingInterruptRef.current = null;
     setIsStreaming(true);
+    setStreamingMsgId(agentMsgId);
+
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -778,19 +895,30 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
       const res = isResume
         ? await agentApi.resume(agent.id, {
             session_id: sessionId,
-            answer: prompt,
-            enable_thinking: enableThinking,
-          })
+            // resume 的 answer 不允许为空(ResumeRequest min_length=1):
+            // 澄清回答时只贴图不打字 → 占位让请求可过,agent 从上下文理解。
+            answer: prompt || '(用户上传了附件)',
+            thinking_level: thinkingLevel,
+            // 反馈保持 plan 上下文的最终保证在服务端（探针读 checkpoint
+            // 推断挂起类型强制 plan，刷新/多端下客户端状态失真也不受影响）；
+            // 此处 plan_mode 仅为提示。
+            plan_mode: planMode || undefined,
+            // 草稿预览：影子条目发起或草稿预览会话（服务端标记延续）
+            preview_draft: agent.draftPreview || sessionPreview || undefined,
+          }, controller.signal)
         : await agentApi.stream(agent.id, {
             input: prompt,
             session_id: sessionId,
-            enable_thinking: enableThinking,
+            thinking_level: thinkingLevel,
+            plan_mode: planMode || undefined,
+            // 草稿预览：影子条目首轮声明，会话建立后由服务端标记延续
+            preview_draft: agent.draftPreview || sessionPreview || undefined,
             // file_ids: persists the reference on the user message (history).
             // file_paths: backend embeds file contents into the LLM user message
             // (agents.py:589-610) — without this the agent never sees the content.
             file_ids: uploadedFileIds.length > 0 ? uploadedFileIds : undefined,
             file_paths: uploadedPaths.length > 0 ? uploadedPaths : undefined,
-          });
+          }, controller.signal);
       // Attachments already handed off to the execution request above
       // (pendingFiles cleared earlier in this function).
       if (!res.ok) {
@@ -806,8 +934,13 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
 
       // 累积流式过程中 agent 产出的 output 文件路径，挂到 agent 消息上内联预览。
       const streamedAttachments: ChatAttachment[] = [];
-      // 累积 thinking 文本（thinking_delta 逐步到达），写进 timeline thinking entry。
+      // 当前 LLM 轮的 thinking 累积与 entry 定位。轮次边界是 thinking 完整事件
+      // （on_chat_model_end）——注意 tool_call_start 在流式期间先于它到达，不能
+      // 作为边界，否则 final 会在 tool entry 之后另起新卡片，把本轮思考重复一遍。
+      // 同轮交错思考块（thinking→text→thinking）归并进同一个 entry，与后端
+      // 持久化结构（final 合并全部块）一致。
       let thinkingText = '';
+      let thinkingEntryId: string | null = null;
 
       for await (const evt of parseSSEStream(res)) {
         if (controller.signal.aborted) break;
@@ -817,23 +950,67 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
         if (!('type' in evt)) {
           // Stream finished — refresh sessions so persisted messages/timeline load,
           // and reload generated files so any new outputs appear immediately.
+          // 无预建会话直接开聊时，后端在首个请求时创建了会话——流结束才绑定
+          // session_id（流式中绑定会触发消息加载 effect 清空流式占位气泡）。
+          if (!activeSessionId && (createdSessionIdRef.current ?? evt.session_id)) {
+            setActiveSessionId(createdSessionIdRef.current ?? evt.session_id);
+            setPendingSessionId(null);
+          }
           refreshSessions();
           filesPanelRef.current?.refresh();
-          // 收敛残留 pending/running 的 tool entry 为 success（跳过 ask_clarification/
-          // confirm_workflow —— 它们 interrupt 等待用户），并挂 usage。
-          setLiveMessages((prev) =>
+          setFeedbackTick((t) => t + 1);  // 本轮可能 load 了技能——刷新反馈态
+          // 权威终态：done 携带与落库同源的 timeline，整体替换流式累加
+          // 结果（防止流内漂移造成重复显示）；旧后端不带 timeline 时走
+          // 原有"收敛 pending/running"路径。
+          const finalTimeline = evt.timeline
+            ? doneTimelineToEntries(evt.timeline, agentMsgId)
+            : null;
+          updateLiveMessages((prev) =>
             prev.map((m) => {
               if (m.id !== agentMsgId) return m;
-              const tl = (m.timeline ?? []).map((e) =>
-                e.type === 'tool' &&
-                (e.toolStatus === 'pending' || e.toolStatus === 'running') &&
-                e.toolName !== 'ask_clarification' &&
-                e.toolName !== 'confirm_workflow' &&
-                e.toolName !== ''
-                  ? { ...e, toolStatus: 'success' as const }
-                  : e,
-              );
-              return { ...m, status: undefined, timeline: tl, usage: evt.usage ?? m.usage };
+              // resume：done timeline 仅含恢复轮条目，替换会丢挂起前的内容——
+              // 流式累加（与 append_to_last_agent 持久化同源）即最终形态，只收敛状态。
+              if (isResume) {
+                return {
+                  ...m, status: undefined,
+                  usage: evt.usage ?? m.usage,
+                  requestId: evt.request_id || m.requestId,
+                };
+              }
+              let tl: TimelineEntry[];
+              if (finalTimeline) {
+                // 权威 timeline 无时间戳：把流式期间记录的工具耗时按 toolCallId
+                // 合并回去（收起态组头要显示执行耗时；对不上的条目优雅降级）。
+                const times = new Map<string, { startedAt?: number; endedAt?: number }>();
+                for (const e of m.timeline ?? []) {
+                  if (e.type === 'tool' && e.toolCallId && (e.startedAt != null || e.endedAt != null)) {
+                    times.set(e.toolCallId, { startedAt: e.startedAt, endedAt: e.endedAt });
+                    toolTimesRef.current.set(e.toolCallId, times.get(e.toolCallId)!);
+                  }
+                }
+                tl = times.size
+                  ? finalTimeline.map((e) =>
+                      e.type === 'tool' && e.toolCallId && times.has(e.toolCallId)
+                        ? { ...e, ...times.get(e.toolCallId) }
+                        : e,
+                    )
+                  : finalTimeline;
+              } else {
+                tl = (m.timeline ?? []).map((e) =>
+                  e.type === 'tool' &&
+                  (e.toolStatus === 'pending' || e.toolStatus === 'running') &&
+                  e.toolName !== 'ask_clarification' &&
+                  e.toolName !== 'confirm_workflow' &&
+                  e.toolName !== ''
+                    ? { ...e, toolStatus: 'success' as const }
+                    : e,
+                );
+              }
+              return {
+                ...m, status: undefined, timeline: tl,
+                usage: evt.usage ?? m.usage,
+                requestId: evt.request_id || m.requestId,  // §8.2 消息级反馈轮次键
+              };
             }),
           );
           continue;
@@ -841,20 +1018,39 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
         switch (evt.type) {
           case 'thinking':
           case 'thinking_delta': {
-            thinkingText += evt.content;
+            // thinking = on_chat_model_end 的权威全文 → 覆盖；thinking_delta = 增量 → 追加。
+            // 按 thinkingEntryId 定位本轮 entry（可能不在末尾——text 已插入），
+            // final 到达即本轮结束：写入全文、收起、清空累积。
+            const isFinal = evt.type === 'thinking';
+            thinkingText = isFinal ? evt.content : thinkingText + evt.content;
             const text = thinkingText;
-            setLiveMessages((prev) =>
+            // id 在 setState 外生成（updater 需保持纯函数，StrictMode 下可能双调）。
+            const pushId = thinkingEntryId
+              ?? `${agentMsgId}-think-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            thinkingEntryId = pushId;
+            if (isFinal) {
+              thinkingText = '';
+              thinkingEntryId = null;
+            }
+            updateLiveMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== agentMsgId) return m;
                 const tl = [...(m.timeline ?? [])];
-                // 更新最后一个 thinking entry，没有就 push。
-                const lastIdx = tl.length - 1;
-                if (lastIdx >= 0 && tl[lastIdx].type === 'thinking') {
-                  tl[lastIdx] = { ...tl[lastIdx], content: text };
+                const idx = tl.findIndex((e) => e.id === pushId);
+                if (idx >= 0) {
+                  tl[idx] = {
+                    ...tl[idx],
+                    content: text,
+                    expanded: isFinal && !tl[idx].userToggled ? false : tl[idx].expanded,
+                  };
                 } else {
-                  tl.push({ id: `${agentMsgId}-think`, type: 'thinking', content: text });
+                  tl.push({ id: pushId, type: 'thinking', content: text, expanded: !isFinal });
                 }
-                return { ...m, status: 'thinking', timeline: tl };
+                // final = 本轮思考结束（on_chat_model_end）。注意事件顺序：final 常
+                // 晚于 tool_call_start 到达（后者已把 status 清为 undefined），此处
+                // 若无条件设回 'thinking'，工具执行期间（tool_call/tool_result 均不
+                // 动 status）气泡会一直错误显示"思考中"，直到下一个 text_delta。
+                return { ...m, status: isFinal ? undefined : 'thinking', timeline: tl };
               }),
             );
             break;
@@ -862,21 +1058,25 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
           case 'tool_call_start': {
             // 先同步 flush 文本 buffer（让 text 出现在 tool 之前），再 push 一个
             // pending tool entry，并重置 text refs（让 tool 之后的新 text 开新 entry）。
+            // 注意：此处不重置 thinking 累积——tool_call_start 在流式期间先于
+            // on_chat_model_end 到达，thinking 的轮次边界是 final 事件本身。
             if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
-            const buf = deltaBufferRef.current;
-            deltaBufferRef.current = null;
-            rafIdRef.current = null;
+            // 必须走 flushDelta 的合并语义（尾巴并入当前轮已存在的 text entry）。
+            // 不能手动把 buf push 成新 entry——那会把一轮正文劈成两个 entry，
+            // 随后 text final 从后往前只覆盖最后一个（尾巴→变成全文），头部
+            // entry 成孤儿，同一轮回复重复显示两张几乎相同的卡。
+            flushDelta();
             textEntryIdRef.current = null;
             textStartedRef.current = false;
-            // tool_call_start 不带 tool_name（名字在后续 tool_call 事件里），
-            // 先 push 一个 pending entry（toolName 空），tool_call 到达时补全。
-            const toolName = '';
+            // tool_call_start 携带首个 chunk 里已流出的工具名（多数模型此刻
+            // 已有名字；个别模型 name 在后续 chunk 才到则为空，此时先显示
+            // "调用工具…"占位），完整名字/args 由后续 tool_call 事件补全。
+            const toolName = evt.tool_name || '';
             const toolEntryId = `${agentMsgId}-tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-            setLiveMessages((prev) =>
+            updateLiveMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== agentMsgId) return m;
                 const tl = [...(m.timeline ?? [])];
-                if (buf) tl.push({ id: `${agentMsgId}-text-${Date.now()}`, type: 'text', content: buf.delta });
                 tl.push({ id: toolEntryId, type: 'tool', content: '', toolName, toolStatus: 'pending' });
                 return { ...m, status: undefined, timeline: tl };
               }),
@@ -884,13 +1084,21 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
             break;
           }
           case 'tool_call': {
-            // 升级 pending tool entry 为 running（填入完整 args），没有就新建。
+            // 升级 pending tool entry 为 running（填入完整 args + toolCallId），
+            // 没有就新建。toolCallId 用于把后续 tool_result 精确配对到本调用
+            //（处理并行同名调用，如两次 kb_search）。
+            // tool_call 完整事件由后端 on_chat_model_end 在 final thinking 之后
+            // 发出，到达即本轮 LLM 已结束；若该轮 final thinking 缺失（reasoning
+            // 提取为空时不发），在此兜底重置累积，避免下一轮思考拼进同一张卡片。
+            thinkingText = '';
+            thinkingEntryId = null;
             if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
-            deltaBufferRef.current = null;
-            rafIdRef.current = null;
+            // 同步 flush 而非直接清空：tool_call 无 start、或 start 与 call 之间
+            // 又有 delta 到达时，尾巴并入当前轮 text entry 而不是丢给 final 覆盖。
+            flushDelta();
             textEntryIdRef.current = null;
             textStartedRef.current = false;
-            setLiveMessages((prev) =>
+            updateLiveMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== agentMsgId) return m;
                 const tl = [...(m.timeline ?? [])];
@@ -901,8 +1109,10 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
                   tl[targetIdx] = {
                     ...tl[targetIdx],
                     toolName: evt.tool_name,
+                    toolCallId: evt.id,
                     args: evt.args,
                     toolStatus: 'running',
+                    startedAt: Date.now(),
                   };
                 } else {
                   tl.push({
@@ -910,8 +1120,10 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
                     type: 'tool',
                     content: '',
                     toolName: evt.tool_name,
+                    toolCallId: evt.id,
                     args: evt.args,
                     toolStatus: 'running',
+                    startedAt: Date.now(),
                   });
                 }
                 return { ...m, timeline: tl };
@@ -922,6 +1134,13 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
           case 'tool_result': {
             const resultContent = evt.content;
             const isError = evt.status === 'error';
+            const tcid = evt.tool_call_id;
+            // 优先按 tool_call_id 精确匹配（处理并行同名调用）；无 id 的旧数据
+            // 回退到 toolName + running 匹配。
+            const matchesEntry = (e: TimelineEntry): boolean =>
+              e.type === 'tool' &&
+              e.toolStatus === 'running' &&
+              (tcid ? e.toolCallId === tcid : e.toolName === evt.tool_name);
             // 解析工具结果里产出的 output 文件，累积到 agent 消息（去重）。
             const newAtts = parseOutputAttachments(resultContent);
             if (newAtts.length > 0) {
@@ -931,21 +1150,18 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
                 }
               }
             }
-            setLiveMessages((prev) =>
+            updateLiveMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== agentMsgId) return m;
                 const tl = [...(m.timeline ?? [])];
                 // 从后往前找匹配的 running tool entry，填入 result + 状态。
                 for (let i = tl.length - 1; i >= 0; i--) {
-                  if (
-                    tl[i].type === 'tool' &&
-                    tl[i].toolName === evt.tool_name &&
-                    tl[i].toolStatus === 'running'
-                  ) {
+                  if (matchesEntry(tl[i])) {
                     tl[i] = {
                       ...tl[i],
                       result: resultContent,
                       toolStatus: isError ? 'error' : 'success',
+                      endedAt: Date.now(),
                     };
                     break;
                   }
@@ -962,30 +1178,33 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
           case 'text_delta':
             // 走 RAF 批处理（appendDelta/flushDelta），平滑且多轮顺序正确。
             appendDelta(agentMsgId, evt.content);
-            setLiveMessages((prev) =>
+            updateLiveMessages((prev) =>
               prev.map((m) => (m.id === agentMsgId ? { ...m, status: undefined } : m)),
             );
             break;
           case 'text': {
             // 权威全文：覆盖最后一个 text entry，没有就 push。
+            // final 标志（后端 on_chat_model_end 无 tool_calls → 最终回答）随
+            // entry 保留——ActivityGroup 以此为无跃迁场景（挂起→恢复轮）的
+            // 权威收起锚点。
             const content = evt.content;
             if (content) {
               if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
               deltaBufferRef.current = null;
               rafIdRef.current = null;
-              setLiveMessages((prev) =>
+              updateLiveMessages((prev) =>
                 prev.map((m) => {
                   if (m.id !== agentMsgId) return m;
                   const tl = [...(m.timeline ?? [])];
                   let found = false;
                   for (let i = tl.length - 1; i >= 0; i--) {
                     if (tl[i].type === 'text') {
-                      tl[i] = { ...tl[i], content };
+                      tl[i] = { ...tl[i], content, final: !!evt.final };
                       found = true;
                       break;
                     }
                   }
-                  if (!found) tl.push({ id: `${agentMsgId}-text-${Date.now()}`, type: 'text', content });
+                  if (!found) tl.push({ id: `${agentMsgId}-text-${Date.now()}`, type: 'text', content, final: !!evt.final });
                   return { ...m, status: undefined, timeline: tl };
                 }),
               );
@@ -997,7 +1216,7 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
             // 错误可能来自中途（如某个工具的加载失败），后续仍可能有事件。
             const errContent = evt.content || '执行出错';
             setStreamError(errContent);
-            setLiveMessages((prev) =>
+            updateLiveMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== agentMsgId) return m;
                 const tl = [...(m.timeline ?? [])];
@@ -1010,19 +1229,37 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
           case 'interrupt': {
             // Agent 经 ask_clarification/confirm_workflow 暂停等待用户回答：
             // 标记该消息为中断态（卡片可交互），记录消息 id 使下次发送走 /resume。
-            setLiveMessages((prev) =>
+            // 后端在 interrupt 事件里把 question/options/fields/context 作为顶级
+            // 字段下发（权威来源），这里回填到对应 ask_clarification tool entry 的
+            // args——即使 tool_call 的 args 缺失/延迟，卡片也能正常渲染。
+            updateLiveMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== agentMsgId) return m;
-                // 把最后一个未答的 ask_clarification/confirm_workflow tool entry
-                // 标为 success（卡片就绪可交互）。
                 const tl = [...(m.timeline ?? [])];
                 for (let i = tl.length - 1; i >= 0; i--) {
                   if (
                     tl[i].type === 'tool' &&
-                    (tl[i].toolName === 'ask_clarification' || tl[i].toolName === 'confirm_workflow') &&
-                    !tl[i].result
+                    !tl[i].result &&
+                    isInterruptTool(tl[i].toolName)
                   ) {
-                    tl[i] = { ...tl[i], toolStatus: 'success' };
+                    if (tl[i].toolName === 'ask_clarification') {
+                      // 把后端权威字段合并进 args（不覆盖已有值）。
+                      const args = { ...tl[i].args };
+                      if (!args.question && evt.question) args.question = evt.question;
+                      if (!args.clarification_type && evt.clarification_type)
+                        args.clarification_type = evt.clarification_type;
+                      if (args.context == null && evt.context != null) args.context = evt.context;
+                      if (args.options == null && evt.options != null) args.options = evt.options;
+                      if (args.fields == null && evt.fields != null) args.fields = evt.fields;
+                      tl[i] = { ...tl[i], args, toolStatus: 'success' };
+                    } else if (tl[i].toolName === 'propose_plan') {
+                      // 计划审批：回填后端权威的 plan 全文（kind=plan）。
+                      const args = { ...tl[i].args };
+                      if (!args.plan && evt.plan) args.plan = evt.plan;
+                      tl[i] = { ...tl[i], args, toolStatus: 'success' };
+                    } else {
+                      tl[i] = { ...tl[i], toolStatus: 'success' };
+                    }
                     break;
                   }
                 }
@@ -1043,959 +1280,324 @@ export function ChatHomepage({ agents: agentsProp, theme = 'dark' }: ChatHomepag
       }
       if (deltaBufferRef.current) flushDelta();
     } catch (err) {
-      const msg = (err as Error).message || '流式请求失败';
-      setStreamError(msg);
-      setLiveMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== agentMsgId) return m;
-          const tl = [...(m.timeline ?? [])];
-          tl.push({ id: `${agentMsgId}-err-${Date.now()}`, type: 'error', content: `❌ ${msg}` });
-          return { ...m, status: 'error', timeline: tl };
-        }),
-      );
+      // 用户主动中止（切换会话 / 点停止生成）时 controller 已 abort：静默退出，
+      // 不弹"流式请求失败"横幅、不写 error entry。仅对真实异常报错。
+      if (!controller.signal.aborted) {
+        const msg = (err as Error).message || '流式请求失败';
+        setStreamError(msg);
+        updateLiveMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== agentMsgId) return m;
+            const tl = [...(m.timeline ?? [])];
+            tl.push({ id: `${agentMsgId}-err-${Date.now()}`, type: 'error', content: `❌ ${msg}` });
+            return { ...m, status: 'error', timeline: tl };
+          }),
+        );
+      }
     } finally {
       setIsStreaming(false);
+      setStreamingMsgId(null);
+      // 中止（stop/切会话）没有 done 事件收尾：占位残留的 thinking 态会让
+      // "思考中"标签与占位动效永远挂着，这里防御性清掉（正常 done 路径已是
+      // undefined，no-op）。
+      updateLiveMessages((prev) =>
+        prev.map((m) => (m.id === agentMsgId && m.status === 'thinking' ? { ...m, status: undefined } : m)),
+      );
       abortRef.current = null;
       refreshSessions();
+      // 空白态新建的会话：流结束（无论 done/stop/异常）统一绑定——
+      // 消息加载 effect 随之拉取权威数据，占位气泡被持久化内容替换。
+      if (createdSessionIdRef.current) {
+        setActiveSessionId(createdSessionIdRef.current);
+        setPendingSessionId(null);
+        createdSessionIdRef.current = null;
+      }
     }
   };
 
   const handleStop = () => {
+    // 先通知服务端停止生成（mid-stream abort：立即打断 LLM token 流/工具执行，
+    // 半截回复不落库，可直接开始新对话），再断本地 SSE 连接（fetch signal）。
+    // 服务端调用 fire-and-forget——409（已结束）等失败不影响本地停止。
+    // 注意：会话切换的 abort（handleSelectSession）不通知服务端，后台跑完
+    // 落库、切回可见是刻意语义。
+    if (activeAgent) void agentApi.stop(activeAgent.id);
     abortRef.current?.abort();
     setIsStreaming(false);
   };
 
+  const handleVoiceTranscriptFinal = (text: string) => {
+    const transcript = text.trim();
+    if (!transcript) return;
+    // 语音输入 = 发送语义：无条件恢复跟随（与文本发送一致）。
+    pinnedRef.current = true;
+    updateLiveMessages((prev) => [
+      ...prev,
+      {
+        id: `msg_voice_user_${Date.now()}`,
+        senderName: '我',
+        avatar: '',
+        role: 'user',
+        content: transcript,
+        timestamp: '刚刚',
+      },
+    ]);
+  };
+
+  const handleVoiceTurnStarted = (message: { request_id?: string }) => {
+    const agent = activeAgent;
+    if (!agent) return;
+    const agentMsgId = `msg_voice_agent_${message.request_id || Date.now()}`;
+    voiceAgentMsgIdRef.current = agentMsgId;
+    textEntryIdRef.current = null;
+    textStartedRef.current = false;
+    deltaBufferRef.current = null;
+    if (rafIdRef.current) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    // 新一轮语音回复开始生成：恢复跟随。
+    pinnedRef.current = true;
+    setStreamingMsgId(agentMsgId);
+    updateLiveMessages((prev) => [
+      ...prev,
+      {
+        id: agentMsgId,
+        senderName: agent.name,
+        avatar: agent.avatar,
+        role: 'agent',
+        agentId: agent.id,
+        content: '',
+        timestamp: '刚刚',
+        status: 'thinking',
+        timeline: [],
+      },
+    ]);
+  };
+
+  const handleVoiceAgentDelta = (delta: string) => {
+    const agentMsgId = voiceAgentMsgIdRef.current;
+    if (agentMsgId && delta) appendDelta(agentMsgId, delta);
+  };
+
+  const handleVoiceTurnEnd = (message: { session_id?: string }) => {
+    if (rafIdRef.current) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    if (deltaBufferRef.current) flushDelta();
+
+    const agentMsgId = voiceAgentMsgIdRef.current;
+    if (agentMsgId) {
+      updateLiveMessages((prev) =>
+        prev.map((item) =>
+          item.id === agentMsgId ? { ...item, status: undefined } : item,
+        ),
+      );
+    }
+    voiceAgentMsgIdRef.current = null;
+    setStreamingMsgId(null);
+    refreshSessions();
+    filesPanelRef.current?.refresh();
+
+    // Voice persistence is complete before turn.end. Reload the same session so
+    // Markdown, tools, attachments and clarification cards use the established
+    // chat renderer instead of a separate voice-only transcript view.
+    const sessionId = message.session_id || activeSessionId;
+    if (!sessionId || sessionId !== activeSessionId) return;
+    void sessionApi.getDetail(sessionId).then((detail) => {
+      const mapped: Message[] = [];
+      for (const record of detail.messages) {
+        if (record.role === 'user') mapped.push(userMessageToDisplay(record));
+        else {
+          const agent = agentsRef.current.find((item) => item.id === detail.session.agent_id);
+          mapped.push(
+            agentMessageToDisplay(record, agent?.name ?? 'Agent', agent?.avatar ?? ''),
+          );
+        }
+      }
+      // 重载完成回到贴底：最新消息就在底部。
+      pinnedRef.current = true;
+      // 就地定稿：流结束的无缝绑定场景下（prev 即刚流完的消息），同位置
+      // 同角色沿用原 id —— React key 稳定 → 列表 DOM 原地更新，消除整列
+      // 重挂载造成的"页面刷新感"（头像重载 / Markdown 重渲染 / 动画重放）。
+      // 数据字段仍全部来自后端权威记录；手动切换会话时 prev 配不上对，
+      // 自然退回后端 id 重建（内容全换，重建符合预期）。
+      setLiveMessages((prev) =>
+        mapped.map((m, i) => {
+          const old = prev[i];
+          return old && old.role === m.role ? { ...m, id: old.id } : m;
+        }),
+      );
+      const pending = [...mapped].reverse().find((item) => item.isInterrupted);
+      pendingInterruptRef.current = pending ? { toolMsgId: pending.id } : null;
+    }).catch((error: Error) => {
+      setStreamError(`刷新语音对话失败：${error.message}`);
+    });
+  };
+
+  const handleVoiceInterruptRequest = (question: string) => {
+    // The voice protocol carries clarification separately from text deltas;
+    // append it optimistically, then turn.end history refresh restores the card.
+    handleVoiceAgentDelta(question);
+  };
+
+  // ── Composer（voice / 文本两态）：空会话态居中渲染，会话态落底渲染 ──
+  const composerEl = (
+    <Composer
+      theme={theme}
+      activeAgent={activeAgent}
+      activeSession={activeSession}
+      activeSessionId={activeSessionId ?? pendingSessionId}
+      inputMode={inputMode} setInputMode={setInputMode}
+      inputText={inputText} setInputText={setInputText}
+      inputTextareaRef={inputTextareaRef} fileInputRef={fileInputRef}
+      pendingFiles={pendingFiles} setPendingFiles={setPendingFiles}
+      uploading={uploading} onUploadFile={handleUploadFile}
+      isStreaming={isStreaming} liveMessages={liveMessages}
+      onSendMessage={handleSendMessage} onStop={handleStop}
+      planMode={planMode} setPlanMode={setPlanMode}
+      thinkingLevel={thinkingLevel} setThinkingLevel={setThinkingLevel}
+      modelMenuOpen={modelMenuOpen} setModelMenuOpen={setModelMenuOpen}
+      voiceAvailable={voiceAvailable}
+      voiceHint={voiceHint}
+      onTranscriptFinal={handleVoiceTranscriptFinal}
+      onTurnStarted={handleVoiceTurnStarted}
+      onAgentDelta={handleVoiceAgentDelta}
+      onTurnEnd={handleVoiceTurnEnd}
+      onInterruptRequest={handleVoiceInterruptRequest}
+      setStreamError={setStreamError}
+    />
+  );
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-0 bg-[#121214] border-0 overflow-hidden relative w-full h-full min-h-0 flex-1">
-      {/* 1. SIDEBAR: Conversations List */}
-      <div className="lg:col-span-3 min-h-0 border-r border-[#27272a] bg-[#18181b]/80 flex flex-col justify-between">
-        <div className="flex flex-col h-full min-h-0">
-          <div className="px-4 h-16 border-b border-[#27272a] flex items-center justify-between relative">
-            <div className="flex items-center gap-1.5 cursor-pointer">
-              <span className="text-sm font-bold text-white font-sans">对话</span>
-              <ChevronDown className="w-3.5 h-3.5 text-[#a1a1aa]" />
-            </div>
-            <div className="relative">
-              <button
-                onClick={() => setShowDropdown(!showDropdown)}
-                className="w-9 h-9 rounded-full bg-[#27272a]/50 border border-[#27272a] flex items-center justify-center text-white hover:bg-[#1f1f23] transition-colors cursor-pointer"
-              >
-                <Plus className="w-4 h-4 text-emerald-400" />
-              </button>
-              {showDropdown && (
-                <div className="absolute right-0 mt-2 w-56 bg-[#18181b] border border-[#27272a] rounded-xl shadow-2xl p-1 z-50 animate-fade-in text-xs font-sans">
-                  <div className="px-3 py-2 text-[10px] text-[#71717a] border-b border-[#27272a] font-semibold uppercase tracking-wider">
-                    新建工作专区
-                  </div>
-                  <button
-                    onClick={() => {
-                      setShowAgentSelectModal(true);
-                      setShowDropdown(false);
-                    }}
-                    className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-[#121214] text-[#fafafa] flex flex-col gap-0.5 transition cursor-pointer"
-                  >
-                    <span className="font-semibold flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                      新建项目
-                    </span>
-                    <span className="text-[10px] text-[#71717a]">选择协作 Agent 启动全新会话</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setShowAgentSelectModal(true);
-                      setShowDropdown(false);
-                    }}
-                    className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-[#121214] text-[#fafafa] flex flex-col gap-0.5 transition border-t border-[#27272a] pt-2 cursor-pointer font-sans"
-                  >
-                    <span className="font-semibold text-emerald-400 flex items-center gap-1.5">
-                      <Bot className="w-3.5 h-3.5 text-emerald-400 font-bold" />
-                      选择 Agent 开始
-                    </span>
-                    <span className="text-[10px] text-[#71717a]">从真实后端创建会话</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
+    <div
+    ref={rootRef}
+    style={{ ['--sess-w' as string]: `${sessW}px`, ['--panel-w' as string]: `${panelW}px` }}
+    className="af-scope theme-indigo flex gap-0 bg-page border-0 overflow-hidden relative w-full h-full min-h-0 flex-1 flex-row"
+  >
+      {/* 1. GLOBAL SIDEBAR：功能导航 + 会话历史 —— 全局常驻（App 各页面共用，
+          非聊天页面由 activePage 渲染在右侧区域，侧栏本身不变） */}
+      <ChatSidebar
+        rootRef={rootRef} startColDrag={startColDrag} setSessW={setSessW}
+        navItems={navItems} activeId={activeId} activePage={activePage}
+        pinnedNav={pinnedNav} togglePin={togglePin}
+        sessions={sessions} sessionsLoading={sessionsLoading}
+        activeSessionId={activeSessionId ?? pendingSessionId}
+        onSelectSession={handleSelectSession} onDeleteSession={handleDeleteSession}
+        activeAgent={activeAgent} agents={pickerAgents}
+        onStartNewWithAgent={handleStartNewWithAgent}
+        userInitial={userInitial} username={username}
+        userMenuOpen={userMenuOpen} setUserMenuOpen={setUserMenuOpen}
+        moreMenuOpen={moreMenuOpen} setMoreMenuOpen={setMoreMenuOpen}
+        onNavigate={onNavigate} onLogout={onLogout} onNavigateTask={onNavigateTask}
+      />
 
-          <div className="flex-1 min-h-0 overflow-y-auto scrollbar-custom p-2 space-y-1">
-            {sessionsLoading && (
-              <div className="p-3 text-[10px] text-[#71717a] font-mono">加载会话中…</div>
-            )}
-            {!sessionsLoading && sessions.length === 0 && (
-              <div className="p-3 text-[10px] text-[#71717a] font-sans">
-                暂无会话。点击右上 + 选择 Agent 新建。
-              </div>
-            )}
-            {sessions.map((sess) => {
-              const infoAgent = agents.find((a) => a.id === sess.agent_id);
-              const isActive = activeSessionId === sess._id;
-              return (
-                <div
-                  key={sess._id}
-                  onClick={() => handleSelectSession(sess._id)}
-                  className={`p-3 rounded-lg flex items-start gap-3 transition-all relative group cursor-pointer select-none ${
-                    isActive
-                      ? theme === 'light'
-                        ? 'bg-slate-200'
-                        : 'bg-[#121214] border border-[#27272a]/70 shadow-lg'
-                      : theme === 'light'
-                        ? 'hover:bg-slate-100'
-                        : 'hover:bg-[#121214]/50 border border-transparent'
-                  }`}
-                >
-                  <div className="relative">
-                    <div className="w-10 h-10 rounded-xl bg-[#121214] border border-[#27272a] flex items-center justify-center text-xl shadow-inner select-none overflow-hidden">
-                      <BotAvatar avatar={infoAgent?.avatar} className="w-full h-full p-1 text-xl" />
-                    </div>
-                    <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-[#18181b]" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex justify-between items-center mb-0.5">
-                      <span className="text-xs font-bold text-white truncate font-sans">
-                        {sess.title || infoAgent?.name || '未命名会话'}
-                      </span>
-                      <span className="text-[10px] text-[#71717a] font-mono leading-none shrink-0">
-                        {formatSessionTime(sess.updated_at)}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#a1a1aa] truncate font-sans leading-relaxed">
-                      {sess.message_count ?? 0} 条消息 · {infoAgent?.name ?? 'Agent'}
-                    </p>
-                  </div>
-                  <button
-                    onClick={(e) => handleDeleteSession(e, sess._id)}
-                    className="absolute right-2 bottom-3 opacity-0 group-hover:opacity-100 p-1 text-slate-500 hover:text-rose-400 hover:bg-[#18181b] rounded-md transition"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="p-3.5 border-t border-[#27272a] bg-[#121214] rounded-none">
-          <div className="flex items-center gap-2">
-            <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-            <span className="text-[10px] text-[#71717a] font-mono">Agent Flow SSE: Connected</span>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. CHAT STREAM PANEL */}
-      <div className="lg:col-span-9 min-h-0 flex flex-col h-full bg-[#121214]">
-        <div className="px-6 h-16 border-b border-[#27272a] bg-[#18181b]/50 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-[#121214] border border-[#27272a] text-xl flex items-center justify-center overflow-hidden">
-              <BotAvatar avatar={activeAgent?.avatar} className="w-full h-full p-1 text-xl" />
-            </div>
-            <div>
-              <h3 className="text-xs font-bold text-white flex items-center gap-1.5 font-sans">
-                {activeSession?.title || activeAgent?.name || '选择一个会话'}
-                <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 text-[10px] font-mono">
-                  SSE 流式
-                </span>
-              </h3>
-              <p className="text-[11px] text-[#71717a] font-sans">
-                {modelLabel(activeAgent?.model)} • {activeAgent?.name ?? '—'}
-              </p>
-            </div>
-          </div>
-          {/* Chat / Files tab switcher */}
-          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#121214] border border-[#27272a]">
-            {(['chat', 'files'] as const).map((tab) => (
-              <button
-                key={tab}
-                onClick={() => setRightTab(tab)}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer ${
-                  rightTab === tab ? 'bg-[#1E5EFF] text-white' : 'text-[#71717a] hover:text-white'
-                }`}
-              >
-                {tab === 'chat' ? '对话' : '文件'}
-              </button>
-            ))}
-          </div>
-        </div>
-
+      {activePage ? (
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">{activePage}</div>
+      ) : (
+      <>
+      {/* 2. CHAT STREAM PANEL：顶栏 = 衬线会话标题 + agent 身份 + 功能区开关 */}
+      <div className="min-h-0 min-w-0 flex flex-col h-full bg-page relative flex-1">
         {streamError && (
-          <div className="px-6 py-2 bg-rose-950/30 border-b border-rose-900/40 text-rose-400 text-[11px] font-sans">
+          <div className="px-6 py-2 bg-sig-fail-soft border-b border-line text-sig-fail text-[11px] font-sans">
             ⚠ {streamError}
           </div>
         )}
 
-        {rightTab === 'files' ? (
-          <SessionFilesPanel ref={filesPanelRef} sessionId={activeSessionId} />
-        ) : (
-        <div className="flex-1 min-h-0 overflow-y-auto scrollbar-custom p-6 space-y-5">
-          <div className="flex items-center justify-center">
-            <span className="px-3 py-1 rounded bg-[#18181b] border border-[#27272a]/60 text-[#71717a] text-[10px] font-mono">
-              对话由 Agent Flow 引擎实时流式生成
-            </span>
-          </div>
-
-          {!activeSession && !sessionsLoading && (
-            <div className="flex flex-col items-center justify-center py-20 text-center">
-              <Bot className="w-10 h-10 text-[#71717a] mb-3" />
-              <p className="text-sm text-[#a1a1aa] font-sans">还没有会话</p>
-              <p className="text-[11px] text-[#71717a] mt-1">
-                点击左上 + 选择一个 Agent 开始对话
-              </p>
-            </div>
-          )}
-
-          {liveMessages.map((msg) => {
-            const isUser = msg.role === 'user';
-            const isAgent = msg.role === 'agent';
-            // agent 消息靠 timeline 渲染（text/tool/thinking/error 按顺序）；
-            // user 消息保持单个气泡。
-            const hasTimeline = isAgent && !!msg.timeline && msg.timeline.length > 0;
-            return (
-              <div
-                key={msg.id}
-                className={`flex items-start gap-4 max-w-4xl animate-fade-in ${isUser ? 'ml-auto flex-row-reverse' : ''}`}
-              >
-                <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 select-none shadow ${
-                  isUser
-                    ? 'bg-[#4f46e5]/15 border border-[#4f46e5]/30 text-indigo-400'
-                    : 'bg-[#18181b] border border-[#27272a] overflow-hidden'
-                }`}>
-                  {isUser ? (
-                    <User className="w-4 h-4" />
-                  ) : (
-                    <BotAvatar avatar={msg.avatar} className="w-full h-full p-1.5 text-lg" />
-                  )}
-                </div>
-                <div className="space-y-1 min-w-0 flex-1">
-                  <div className={`flex items-center gap-2 text-[10px] ${isUser ? 'justify-end' : ''}`}>
-                    {!isUser && (
-                      <span className="font-bold text-[#a1a1aa] font-sans">
-                        {msg.senderName}
-                        {msg.status === 'thinking' && <span className="text-indigo-400 ml-1">· 思考中</span>}
-                      </span>
-                    )}
-                    <span className="text-[#71717a] font-mono">{msg.timestamp}</span>
-                    {!isUser && msg.usage?.total_tokens ? (
-                      <span className="text-[#71717a] font-mono">
-                        · {msg.usage.total_tokens.toLocaleString()} tokens
-                        {msg.usage.llm_calls != null && msg.usage.llm_calls > 1
-                          ? ` · ${msg.usage.llm_calls} 轮`
-                          : ''}
-                      </span>
-                    ) : null}
-                  </div>
-                  {hasTimeline ? (
-                    <div className="space-y-2 max-w-2xl">
-                      {msg.timeline!.map((entry, idx) => {
-                        const isLast = idx === msg.timeline!.length - 1;
-                        if (entry.type === 'text') {
-                          return (
-                            <div
-                              key={entry.id}
-                              className="p-4 rounded-xl rounded-tl-none text-[12.5px] leading-relaxed border font-sans select-text shadow-sm bg-[#18181b] border-[#27272a] text-[#e4e4e7]"
-                            >
-                              <Markdown content={entry.content} />
-                              {/* agent 消息的产出附件挂在最后一个 text entry 后面 */}
-                              {isLast && msg.attachments && msg.attachments.length > 0 && (
-                                <div className="flex flex-wrap gap-2 mt-3 pt-3 border-t border-current/10">
-                                  {msg.attachments.map((att, i) => (
-                                    <ChatAttachmentCard
-                                      key={`${msg.id}-att-${i}-${att.ref}`}
-                                      att={att}
-                                      sessionId={activeSessionId}
-                                    />
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        }
-                        if (entry.type === 'thinking') {
-                          return (
-                            <ThinkingEntryCard
-                              key={entry.id}
-                              entry={entry}
-                              onToggle={() =>
-                                setLiveMessages((prev) =>
-                                  prev.map((m) =>
-                                    m.id === msg.id
-                                      ? {
-                                          ...m,
-                                          timeline: (m.timeline ?? []).map((e) =>
-                                            e.id === entry.id ? { ...e, expanded: !e.expanded } : e,
-                                          ),
-                                        }
-                                      : m,
-                                  ),
-                                )
-                              }
-                            />
-                          );
-                        }
-                        if (entry.type === 'error') {
-                          return (
-                            <div
-                              key={entry.id}
-                              className="p-4 rounded-xl rounded-tl-none text-[12.5px] leading-relaxed border font-sans shadow-sm bg-rose-950/20 border-rose-900/40 rounded-tl-none text-rose-300"
-                            >
-                              {entry.content}
-                            </div>
-                          );
-                        }
-                        // tool entry
-                        return (
-                          <ToolEntryCard
-                            key={entry.id}
-                            entry={entry}
-                            msgId={msg.id}
-                            interrupted={!!msg.isInterrupted}
-                            onAnswer={(a) => handleSendMessage(undefined, a)}
-                          />
-                        );
-                      })}
-                    </div>
-                  ) : (
-                  <div
-                    className={`p-4 rounded-xl text-[12.5px] leading-relaxed border font-sans select-text shadow-sm ${
-                      msg.status === 'thinking'
-                        ? 'bg-indigo-950/20 border-indigo-900/40 rounded-tl-none text-indigo-300 italic'
-                        : isUser
-                          ? 'bg-[#4f46e5]/10 border-[#4f46e5]/30 rounded-tr-none text-[#fafafa]'
-                          : 'bg-[#18181b] border-[#27272a] rounded-tl-none text-[#e4e4e7]'
-                    }`}
-                  >
-                    {msg.content
-                      ? <Markdown content={msg.content} />
-                      : (msg.status === 'thinking' ? '…' : '')}
-                    {/* 可预览附件挂在气泡内部（紧随正文，非独立一行）。 */}
-                    {msg.attachments && msg.attachments.length > 0 && (
-                      <div className={`flex flex-wrap gap-2 mt-3 pt-3 border-t border-current/10 ${isUser ? 'justify-end' : ''}`}>
-                        {msg.attachments.map((att, i) => (
-                          <ChatAttachmentCard
-                            key={`${msg.id}-att-${i}-${att.ref}`}
-                            att={att}
-                            sessionId={activeSessionId}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-          <div ref={messageEndRef} />
-        </div>
-        )}
-
-        {/* Input box (chat tab only) */}
-        {rightTab === 'chat' && (
-        <div className="p-4 border-t border-[#27272a]">
-          <form onSubmit={handleSendMessage} className="relative bg-[#18181b] border border-[#27272a] rounded-xl p-3 flex flex-col justify-between">
-            {pendingFiles.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 mb-2">
-                {pendingFiles.map((f, i) => (
-                  <span key={`${f.name}-${i}`} className="flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-300 font-sans">
-                    <FileCode className="w-3 h-3" />
-                    <span className="max-w-[140px] truncate">{f.name}</span>
-                    <button
-                      type="button"
-                      onClick={() => setPendingFiles((prev) => prev.filter((_, j) => j !== i))}
-                      className="hover:text-white cursor-pointer"
-                    >
-                      <X className="w-2.5 h-2.5" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-            <textarea
-              rows={2}
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              placeholder={
-                activeSession
-                  ? '跟我说说你的偏好和要求，我会更懂你（Enter 发送，Shift+Enter 换行）'
-                  : '请先在左侧选择或新建一个会话'
-              }
-              disabled={!activeSession || isStreaming}
-              className="w-full bg-transparent text-xs text-white focus:outline-none resize-none font-sans placeholder-[#71717a] leading-relaxed disabled:opacity-50"
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSendMessage();
-                }
-              }}
-            />
-            <div className="flex items-center justify-between border-t border-[#27272a]/50 pt-2.5 mt-2">
-              <div className="flex items-center gap-2">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  className="hidden"
-                  onChange={handleUploadFile}
-                  disabled={!activeSessionId || uploading || isStreaming}
-                />
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={!activeSessionId || uploading || isStreaming}
-                  className="w-6 h-6 rounded-full bg-[#121214] border border-[#27272a] flex items-center justify-center text-white hover:bg-[#27272a] hover:text-emerald-400 transition disabled:opacity-40"
-                  title="上传文件附件"
-                >
-                  {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Paperclip className="w-3.5 h-3.5" />}
-                </button>
-                {/* Thinking-mode toggle */}
-                <button
-                  type="button"
-                  onClick={() => setEnableThinking((v) => !v)}
-                  className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold transition cursor-pointer select-none ${
-                    enableThinking
-                      ? 'bg-violet-500/15 border-violet-500/40 text-violet-300'
-                      : 'bg-[#121214] border-[#27272a] text-[#71717a] hover:text-white'
-                  }`}
-                  title="思考模式（enable_thinking）— 流式返回思考过程"
-                >
-                  <Brain className="w-3 h-3" />
-                  {enableThinking ? '思考' : '直答'}
-                </button>
-                <span className="text-[10px] text-[#71717a] font-sans flex items-center gap-1 select-none">
-                  <CheckCircle className="w-3 h-3 text-indigo-400" />
-                  {isStreaming ? '正在接收流…' : uploading ? '上传中…' : '就绪'}
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1 bg-[#121214] border border-[#27272a] rounded px-2 py-0.5 text-[10px] font-mono text-[#a1a1aa] select-none">
-                  <span>{modelLabel(activeAgent?.model)}</span>
-                </div>
-                {isStreaming ? (
-                  <button
-                    type="button"
-                    onClick={handleStop}
-                    className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer bg-rose-600 hover:bg-rose-500 text-white"
-                    title="中断"
-                  >
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    disabled={(!inputText.trim() && pendingFiles.length === 0) || !activeSession}
-                    className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition ${
-                      (inputText.trim() || pendingFiles.length > 0) && activeSession
-                        ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-md'
-                        : 'bg-[#27272a] text-[#71717a]'
-                    }`}
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            </div>
-          </form>
-        </div>
-        )}
-      </div>
-
-      {/* 3. SELECT AGENT FOR NEW SESSION MODAL */}
-      {showAgentSelectModal && (
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-fade-in text-xs font-sans">
-          <div className="w-full max-w-lg bg-[#18181b] border border-[#27272a] rounded-xl shadow-2xl relative overflow-hidden">
-            <div className="p-4 border-b border-[#27272a] flex justify-between items-center bg-[#121214]/60">
-              <h3 className="text-sm font-bold text-white flex items-center gap-1.5 font-sans">
-                <Sparkles className="w-4 h-4 text-emerald-400" />
-                选择协作 Agent 开始会话
-              </h3>
-              <button
-                onClick={() => setShowAgentSelectModal(false)}
-                className="text-[#71717a] hover:text-white font-bold cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="p-5 max-h-[400px] overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-3">
-              {agents.length === 0 && (
-                <div className="col-span-full text-center text-[#71717a] py-8">
-                  暂无可用 Agent，请先在 Agent 空间创建。
-                </div>
-              )}
-              {agents.map((agent) => (
-                <div
-                  key={agent.id}
-                  onClick={() => handleStartNewWithAgent(agent)}
-                  className="p-3 border border-[#27272a] bg-[#121214]/50 rounded-xl hover:border-emerald-500/50 hover:bg-[#121214] cursor-pointer transition flex gap-3"
-                >
-                  <div className="w-10 h-10 rounded-xl bg-[#18181b] border border-[#27272a] text-xl flex items-center justify-center shrink-0 shadow-inner select-none overflow-hidden">
-                    <BotAvatar avatar={agent.avatar} className="w-full h-full p-1 text-xl" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h4 className="font-bold text-white truncate">{agent.name}</h4>
-                    <p className="text-[10px] text-[#71717a] line-clamp-2 mt-0.5 leading-normal">
-                      {agent.description}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div className="p-4 border-t border-[#27272a] bg-[#121214] flex justify-end">
-              <button
-                onClick={() => setShowAgentSelectModal(false)}
-                className="px-4 py-2 border border-[#27272a] hover:bg-[#18181b] text-slate-400 hover:text-white rounded-lg cursor-pointer font-semibold"
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function updateMsg(
-  prev: Message[],
-  id: string,
-  patch: Partial<Message>,
-): Message[] {
-  return prev.map((m) => (m.id === id ? { ...m, ...patch } : m));
-}
-
-function formatSessionTime(iso: string): string {
-  try {
-    const d = new Date(iso);
-    const now = Date.now();
-    const diff = now - d.getTime();
-    if (diff < 60_000) return '刚刚';
-    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`;
-    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}小时前`;
-    return d.toLocaleDateString();
-  } catch {
-    return '';
-  }
-}
-
-/* ────────────────────────────────────────────────────────────
-   Tool-call rendering helpers + ToolCallCard
-   Mirrors the structured tool card from frontend/src/components/chat-panel.tsx:
-   a status-colored header (running/success/error) with a collapsible detail
-   pane showing formatted request args + return result.
-   ──────────────────────────────────────────────────────────── */
-
-/** Per-status visual config. Uses Tailwind opacity color tokens so it renders
- *  correctly in both dark and light themes (no raw hex). `hover` deepens the
- *  same status color slightly (→ /15) for a subtle, theme-safe lift instead of
- *  overlaying an unrelated neutral that looks jarring on a colored card. */
-const TOOL_STATUS_CFG: Record<
-  NonNullable<Message['toolStatus']>,
-  { wrap: string; hover: string; icon: string; label: string }
-> = {
-  pending: {
-    wrap: 'bg-amber-500/10 border-amber-500/30',
-    hover: 'hover:bg-amber-500/15',
-    icon: 'text-amber-400',
-    label: '正在生成参数',
-  },
-  running: {
-    wrap: 'bg-amber-500/10 border-amber-500/30',
-    hover: 'hover:bg-amber-500/15',
-    icon: 'text-amber-400',
-    label: '执行中…',
-  },
-  success: {
-    wrap: 'bg-emerald-500/10 border-emerald-500/30',
-    hover: 'hover:bg-emerald-500/15',
-    icon: 'text-emerald-400',
-    label: '已完成',
-  },
-  error: {
-    wrap: 'bg-rose-500/10 border-rose-500/30',
-    hover: 'hover:bg-rose-500/15',
-    icon: 'text-rose-400',
-    label: '失败',
-  },
-};
-
-/** Pretty-print a tool's request args. Falls back to String() on failure. */
-function formatToolArgs(args?: Record<string, unknown>): string {
-  if (!args || Object.keys(args).length === 0) return '';
-  try {
-    return JSON.stringify(args, null, 2);
-  } catch {
-    return String(args);
-  }
-}
-
-/** Try to pretty-print a tool result. If it parses as JSON, re-serialize it
- *  indented; otherwise return the raw string. */
-function formatToolResult(raw?: string): { text: string; isJson: boolean } {
-  if (!raw) return { text: '', isJson: false };
-  const trimmed = raw.trim();
-  if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) {
-    return { text: raw, isJson: false };
-  }
-  try {
-    return { text: JSON.stringify(JSON.parse(trimmed), null, 2), isJson: true };
-  } catch {
-    return { text: raw, isJson: false };
-  }
-}
-
-const RESULT_COLLAPSE_THRESHOLD = 800;
-
-/** Thinking entry — collapsible reasoning card. */
-function ThinkingEntryCard({
-  entry,
-  onToggle,
-}: {
-  entry: TimelineEntry;
-  onToggle: () => void;
-}) {
-  const expanded = !!entry.expanded;
-  return (
-    <div className="rounded-lg border border-blue-100 bg-blue-50/50 overflow-hidden font-sans dark:border-indigo-900/40 dark:bg-indigo-950/20">
-      <button
-        type="button"
-        onClick={onToggle}
-        className="w-full flex items-center gap-2 px-3 py-2 border-0 bg-transparent cursor-pointer text-left hover:bg-blue-50 dark:hover:bg-indigo-950/40 transition-colors"
-      >
-        <Brain className="text-indigo-400" size={13} />
-        <span className="text-xs font-medium text-indigo-300">思考过程</span>
-        <span className="text-[10px] text-indigo-400/60 ml-auto">{expanded ? '收起' : '展开'}</span>
-        <ChevronRight className={`w-3 h-3 text-indigo-400/60 transition-transform ${expanded ? 'rotate-90' : ''}`} />
-      </button>
-      {expanded && (
-        <div className="px-3 pb-2 pt-2 text-xs text-indigo-300/80 whitespace-pre-wrap leading-relaxed border-t border-indigo-900/40 italic">
-          {entry.content}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** Tool entry card — renders a timeline tool entry. Dispatches to
- *  ClarificationCard / WorkflowProposalCard / WorkflowTaskCard for known
- *  tool types, else a generic collapsible tool card. Reads entry fields
- *  (toolName/args/result/toolStatus) instead of flat message fields. */
-function ToolEntryCard({
-  entry,
-  msgId,
-  interrupted,
-  onAnswer,
-}: {
-  entry: TimelineEntry;
-  msgId: string;
-  interrupted: boolean;
-  onAnswer?: (answer: string) => void;
-}) {
-  // ask_clarification 走专门的交互卡片（按 clarification_type 分样式）。
-  if (entry.toolName === 'ask_clarification') {
-    return <ClarificationCard entry={entry} interrupted={interrupted} onAnswer={onAnswer} />;
-  }
-  // confirm_workflow：工作流确认卡片（从 tool_call args 渲染，tool_result 决定终态）。
-  if (entry.toolName === 'confirm_workflow') {
-    const args = entry.args ?? {};
-    const resultText = entry.result ?? '';
-    const isRejection = /取消|拒绝|cancel/i.test(resultText);
-    const forceAction = entry.result ? (isRejection ? 'rejected' : 'confirmed') : undefined;
-    return (
-      <WorkflowProposalCard
-        proposal={{
-          type: 'workflow_proposal',
-          workflow_name: String(args.workflow_name ?? ''),
-          workflow_description: String(args.description ?? ''),
-          input_preview: (args.params ?? {}) as Record<string, unknown>,
-        }}
-        forceAction={forceAction}
-        onConfirm={(wfName) => {
-          onAnswer?.(`确认执行 ${wfName}`);
-          return true;
-        }}
-      />
-    );
-  }
-  // dispatch_workflow：解析 task_created → 内嵌可展开 task 卡片。
-  if (entry.toolName === 'dispatch_workflow') {
-    const created = parseTaskCreated(entry.result);
-    if (created) return <WorkflowTaskCard created={created} />;
-  }
-  const status = entry.toolStatus ?? 'running';
-  const cfg = TOOL_STATUS_CFG[status];
-  const [expanded, setExpanded] = useState(false);
-  const [resultExpanded, setResultExpanded] = useState(false);
-
-  const argsText = formatToolArgs(entry.args);
-  const result = formatToolResult(entry.result);
-  const hasDetail = Boolean(argsText || result.text);
-  const resultTooLong = result.text.length > RESULT_COLLAPSE_THRESHOLD;
-  const shownResult =
-    !resultExpanded && resultTooLong
-      ? result.text.slice(0, RESULT_COLLAPSE_THRESHOLD) + '…'
-      : result.text;
-
-  const StatusIcon =
-    status === 'running' || status === 'pending' ? Loader2 : status === 'success' ? CheckCircle : AlertTriangle;
-
-  return (
-    <div className={`rounded-xl rounded-tl-none border overflow-hidden font-sans ${cfg.wrap}`}>
-      {/* Header — click to toggle detail */}
-      <button
-        type="button"
-        onClick={() => hasDetail && setExpanded((v) => !v)}
-        className={`w-full flex items-center gap-2 px-3.5 py-2.5 bg-transparent border-0 text-left transition-colors ${
-          hasDetail ? `cursor-pointer ${cfg.hover}` : 'cursor-default'
-        }`}
-      >
-        <StatusIcon
-          className={`w-3.5 h-3.5 shrink-0 ${cfg.icon} ${status === 'running' || status === 'pending' ? 'animate-spin' : ''}`}
+        {/* 新会话首条消息的流式期间 activeSession 仍为 null（流结束才绑定，
+            见 handleSendMessage 的 createdSessionIdRef 注释）——此时按
+            liveMessages 判定，直接进入会话视图展示占位气泡与流式输出 */}
+        {(!activeSession && liveMessages.length === 0) ? (
+        <EmptySession
+          composerEl={composerEl}
+          agents={pickerAgents}
+          activeAgent={activeAgent}
+          agentMenuOpen={agentMenuOpen}
+          setAgentMenuOpen={setAgentMenuOpen}
+          onSelectAgent={handleStartNewWithAgent}
+          onPickSuggestion={setInputText}
+          modelLabel={modelLabel}
         />
-        <Wrench className={`w-3.5 h-3.5 shrink-0 ${cfg.icon}`} />
-        <span className={`text-xs font-semibold truncate ${cfg.icon}`}>
-          {entry.toolName || 'unknown_tool'}
-        </span>
-        <span className={`text-[10px] ${cfg.icon} opacity-70`}>{cfg.label}</span>
-        {hasDetail && (
-          <span className={`ml-auto flex items-center gap-1 text-[10px] ${cfg.icon} opacity-70`}>
-            {expanded ? '收起' : '详情'}
-            <ChevronRight
-              className={`w-3 h-3 transition-transform ${expanded ? 'rotate-90' : ''}`}
-            />
-          </span>
-        )}
-      </button>
+        ) : (
+        <>
+        <SessionHeader
+          activeSession={activeSession}
+          agents={pickerAgents}
+          activeAgent={activeAgent}
+          agentMenuOpen={agentMenuOpen}
+          setAgentMenuOpen={setAgentMenuOpen}
+          onSelectAgent={handleStartNewWithAgent}
+          panelOpen={panelOpen}
+          onTogglePanel={() => setPanelOpen((v) => !v)}
+          modelLabel={modelLabel}
+          todos={currentTodos}
+        />
 
-      {/* Detail pane */}
-      {expanded && hasDetail && (
-        <div className="border-t border-[#27272a] px-3.5 pb-3 pt-2.5 space-y-2.5">
-          {argsText && (
-            <div>
-              <div className={`text-[10px] font-semibold mb-1 opacity-60 ${cfg.icon}`}>
-                请求参数
-              </div>
-              <pre className="text-[11px] leading-relaxed whitespace-pre-wrap break-all rounded-lg p-2 bg-[#121214] border border-[#27272a] text-[#a1a1aa] font-mono max-h-48 overflow-y-auto">
-                {argsText}
-              </pre>
-            </div>
-          )}
-          {result.text && (
-            <div>
-              <div className={`text-[10px] font-semibold mb-1 opacity-60 ${cfg.icon} flex items-center gap-1.5`}>
-                返回结果
-                {result.isJson && (
-                  <span className="px-1 py-0 rounded bg-[#27272a] text-[9px] opacity-80">JSON</span>
-                )}
-              </div>
-              <pre className="text-[11px] leading-relaxed whitespace-pre-wrap break-all rounded-lg p-2 bg-[#121214] border border-[#27272a] text-[#a1a1aa] font-mono max-h-64 overflow-y-auto">
-                {shownResult}
-              </pre>
-              {resultTooLong && (
-                <button
-                  type="button"
-                  onClick={() => setResultExpanded((v) => !v)}
-                  className={`mt-1 text-[10px] underline ${cfg.icon} opacity-80 hover:opacity-100 cursor-pointer`}
-                >
-                  {resultExpanded ? '收起结果' : `展开全部 (${result.text.length} 字符)`}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
+        <MessageList
+          messages={liveMessages}
+          activeSession={activeSession}
+          sessionsLoading={sessionsLoading}
+          activeAgent={activeAgent}
+          activeSessionId={activeSessionId ?? pendingSessionId}
+          isStreaming={isStreaming}
+          pinnedRef={pinnedRef}
+          streamingMsgId={streamingMsgId}
+          feedbackMap={feedbackMap}
+          chatScrollRef={chatScrollRef}
+          messageEndRef={messageEndRef}
+          setShowJumpToBottom={setShowJumpToBottom}
+          showJumpToBottom={showJumpToBottom}
+          theme={theme}
+          onAnswer={(a) => handleSendMessage(undefined, a)}
+          inputTextareaRef={inputTextareaRef}
+          onDismissInterrupt={handleDismissInterrupt}
+          onApprovePlan={handleApprovePlan}
+          onVote={handleVoteMessage}
+          onRegenerate={(before) => {
+            const lastUser = [...liveMessages.slice(0, liveMessages.indexOf(before))].reverse().find((m) => m.role === 'user');
+            if (lastUser?.content) {
+              void handleSendMessage(undefined, lastUser.content);
+            } else {
+              toast.error('找不到原始输入，无法重新生成');
+            }
+          }}
+        />
 
-/* ────────────────────────────────────────────────────────────
-   ClarificationCard — ask_clarification 交互卡片
-   按 clarification_type 分样式渲染问题 + 选项/按钮 + 内联输入。
-   交互态（!answered && clarificationActive）选项可点、内联可填；已回答后选项
-   静态高亮、答案以 indigo 气泡附在卡片下方。暗色配色用 Tailwind opacity token，
-   明暗主题通用。对照 frontend/src/components/chat-panel.tsx 的 ask_clarification 渲染。
-   ──────────────────────────────────────────────────────────── */
-function ClarificationCard({
-  entry,
-  interrupted,
-  onAnswer,
-}: {
-  entry: TimelineEntry;
-  interrupted: boolean;
-  onAnswer?: (answer: string) => void;
-}) {
-  const args = entry.args ?? {};
-  const question = args.question ? String(args.question) : '';
-  // LLM 可能把 options 传成 JSON 字符串，做一次兼容解析。
-  const rawOptions = args.options;
-  let options: string[] = [];
-  if (Array.isArray(rawOptions)) options = rawOptions as string[];
-  else if (typeof rawOptions === 'string') {
-    try {
-      options = JSON.parse(rawOptions);
-    } catch {
-      /* ignore */
-    }
-  }
-  const clarificationType = args.clarification_type
-    ? String(args.clarification_type)
-    : 'missing_info';
-  const answered = !!entry.result;
-  // 交互态：未回答 + 消息处于中断态（interrupt 挂起中，或历史回填恢复的中断）。
-  const interactive = !answered && interrupted;
-
-  // fields 向导模式：ask_clarification 带 fields 时渲染多步结构化表单，
-  // 单次收集多个字段。fields 可能是数组或 JSON 字符串（LLM 容错）。
-  const rawFields = args.fields;
-  let formFields: ClarificationField[] = [];
-  if (Array.isArray(rawFields)) formFields = rawFields as ClarificationField[];
-  else if (typeof rawFields === 'string') {
-    try {
-      const parsed = JSON.parse(rawFields);
-      if (Array.isArray(parsed)) formFields = parsed as ClarificationField[];
-    } catch {
-      /* ignore */
-    }
-  }
-  if (formFields.length > 0) {
-    return (
-      <ClarificationFormCard
-        question={question}
-        context={args.context ? String(args.context) : undefined}
-        fields={formFields}
-        answered={answered}
-        result={entry.result}
-        onSubmit={(jsonStr) => onAnswer?.(jsonStr)}
-      />
-    );
-  }
-
-  const [inlineText, setInlineText] = useState('');
-  const submitInline = () => {
-    const t = inlineText.trim();
-    if (!t) return;
-    onAnswer?.(t);
-    setInlineText('');
-  };
-
-  const isRisk = clarificationType === 'risk_confirmation';
-  const isSuggestion = clarificationType === 'suggestion';
-  const verticalOptions =
-    clarificationType === 'approach_choice' || clarificationType === 'ambiguous_requirement';
-
-  const palette = isRisk
-    ? { wrap: 'bg-amber-500/10 border-amber-500/30', q: 'text-amber-200', icon: '⚠️' }
-    : isSuggestion
-      ? { wrap: 'bg-emerald-500/10 border-emerald-500/30', q: 'text-emerald-200', icon: '💡' }
-      : { wrap: 'bg-indigo-500/10 border-indigo-500/30', q: 'text-indigo-200', icon: '❓' };
-
-  return (
-    <div className="flex flex-col gap-2">
-      <div className={`rounded-xl rounded-tl-none border px-4 py-3 font-sans ${palette.wrap}`}>
-        <div className="flex items-start gap-2.5">
-          <span className="text-sm mt-0.5 select-none">{palette.icon}</span>
-          <div className="flex-1 min-w-0">
-            <div className={`text-[13px] whitespace-pre-wrap leading-relaxed ${palette.q}`}>
-              {question}
-            </div>
-
-            {options.length > 0 && (
-              <div className={`flex gap-2 mt-3 ${verticalOptions ? 'flex-col' : 'flex-wrap'}`}>
-                {options.map((opt, i) =>
-                  interactive ? (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => onAnswer?.(opt)}
-                      className="text-left px-3 py-1.5 rounded-lg text-xs border bg-[#121214] border-[#27272a] text-slate-200 hover:border-indigo-500/50 hover:bg-indigo-500/10 transition cursor-pointer"
-                    >
-                      {opt}
-                    </button>
-                  ) : (
-                    <div
-                      key={i}
-                      className={`px-3 py-1.5 rounded-lg text-xs border transition-colors ${
-                        entry.result === opt
-                          ? 'bg-indigo-500/15 border-indigo-500/50 text-indigo-200 font-medium'
-                          : 'bg-[#121214]/60 border-[#27272a] text-[#71717a]'
-                      }`}
-                    >
-                      {opt}
-                      {entry.result === opt && <span className="ml-1.5 text-indigo-400">✓</span>}
-                    </div>
-                  ),
-                )}
-              </div>
-            )}
-
-            {/* risk_confirmation：确认执行 / 取消 */}
-            {interactive && isRisk && (
-              <div className="flex gap-2 mt-3">
-                <button
-                  type="button"
-                  onClick={() => onAnswer?.('确认')}
-                  className="px-3.5 py-1.5 rounded-lg text-xs bg-rose-600 text-white hover:bg-rose-500 transition cursor-pointer"
-                >
-                  确认执行
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onAnswer?.('取消')}
-                  className="px-3.5 py-1.5 rounded-lg text-xs bg-[#121214] border border-[#27272a] text-slate-300 hover:bg-[#27272a] transition cursor-pointer"
-                >
-                  取消
-                </button>
-              </div>
-            )}
-
-            {/* suggestion：接受按钮 */}
-            {interactive && isSuggestion && (
-              <div className="flex gap-2 mt-3 items-center">
-                <button
-                  type="button"
-                  onClick={() => onAnswer?.('接受建议')}
-                  className="px-3.5 py-1.5 rounded-lg text-xs bg-emerald-600 text-white hover:bg-emerald-500 transition cursor-pointer"
-                >
-                  接受
-                </button>
-                <span className="text-[11px] text-[#71717a]">或输入其他回答</span>
-              </div>
-            )}
-
-            {/* 内联自由输入（交互态通用兜底） */}
-            {interactive && (
-              <div className="flex gap-1.5 mt-2.5">
-                <input
-                  type="text"
-                  value={inlineText}
-                  onChange={(e) => setInlineText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      submitInline();
-                    }
-                  }}
-                  placeholder="输入你的回答…"
-                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs border border-[#27272a] bg-[#121214] text-slate-200 placeholder:text-[#52525b] focus:outline-none focus:border-indigo-500/50"
-                />
-                <button
-                  type="button"
-                  onClick={submitInline}
-                  disabled={!inlineText.trim()}
-                  className="px-2.5 py-1.5 rounded-lg text-xs bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40 transition cursor-pointer"
-                >
-                  发送
-                </button>
-              </div>
-            )}
+        {/* composer 同理：流式期间（activeSession 未绑定）也要保持输入框可见 */}
+        {(activeSession || liveMessages.length > 0) && (
+          <div
+            ref={(el) => {
+              if (!el) return;
+              const ro = new ResizeObserver(() => {
+                document.documentElement.style.setProperty('--composer-h', `${el.offsetHeight}px`);
+              });
+              ro.observe(el);
+            }}
+            className="px-4 pb-4 pt-2"
+          >
+            {composerEl}
           </div>
-        </div>
+        )}
+
+      </>
+      )}
       </div>
 
-      {/* 用户答案：indigo 右对齐气泡 */}
-      {answered && (
-        <div className="flex flex-row-reverse">
-          <div className="max-w-[75%] rounded-xl rounded-tr-sm px-3 py-2 text-[13px] leading-relaxed bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 whitespace-pre-wrap">
-            {entry.result}
-          </div>
-        </div>
+      {/* 4. RIGHT PANEL：产物 + 后续扩展功能（左右可拉伸，默认关闭，≥lg 显示）。
+          根级子级（聊天面板 div 之外）——否则会被纵向排到 composer 下方 */}
+      {panelOpen && (
+        <ArtifactsPanel
+          rootRef={rootRef}
+          startColDrag={startColDrag}
+          setPanelW={setPanelW}
+          artifactCount={artifactCount}
+          onClose={() => setPanelOpen(false)}
+          filesPanelRef={filesPanelRef}
+          activeSessionId={activeSessionId ?? pendingSessionId}
+        />
+      )}
+      </>
       )}
     </div>
   );

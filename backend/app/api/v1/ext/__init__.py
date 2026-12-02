@@ -5,9 +5,12 @@ from fastapi import APIRouter, Depends, Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.status import HTTP_429_TOO_MANY_REQUESTS
 
-from app.core.auth_apikey import ApiKeyPrincipal, get_api_key_principal
+from app.core.auth_apikey import (
+    ApiKeyPrincipal,
+    get_api_key_principal,
+    get_api_key_principal_allow_unbound,
+)
 from app.core.rate_limiter import check_rate_limit
-from app.core.user_auth_state import is_introspect_stale
 from app.services.api_key_stats_service import record_request
 from app.services.ext_api_call_log_service import (
     ExtCallContext,
@@ -21,52 +24,23 @@ router = APIRouter(
 )
 
 
-def resolve_user_id(
-    principal: ApiKeyPrincipal,
-    visitor_id: str | None,
-) -> str:
+def resolve_user_id(principal: ApiKeyPrincipal) -> str:
     """Resolve the stable user_id for session/audit attribution.
 
-    - Callback-verification mode (api_key.user_info_url non-empty):
-      principal.user_id is already set to ``f"{owner}:{sub}"`` by the
-      auth dependency. visitor_id is ignored.
-    - Legacy mode (user_info_url empty): compose from visitor_id;
-      falls back to owner_user_id when visitor_id is absent.
+    user_id 即外部身份解析出的 platform_user_id（v4：external_identities
+    反查所得平台用户 id），由 get_api_key_principal 校验后设置。
     """
-    if principal.user_id:
-        return principal.user_id
-    if visitor_id:
-        return f"{principal.owner_user_id}:{visitor_id}"
-    return principal.owner_user_id
+    return principal.user_id or principal.owner_user_id
 
 
-def _split_user_sub(principal: ApiKeyPrincipal) -> str:
-    """Extract the sub portion from principal.user_id (callback mode only).
-
-    principal.user_id is ``f"{owner}:{sub}"`` in callback mode; we strip
-    the owner prefix to leave just the partner-side sub. Returns "" in
-    legacy mode.
-    """
-    if not principal.user_id:
-        return ""
-    # owner_user_id is the prefix; everything after the first ":" is sub.
-    prefix = f"{principal.owner_user_id}:"
-    if principal.user_id.startswith(prefix):
-        return principal.user_id[len(prefix):]
-    return principal.user_id
-
-
-async def auth_and_rate_limit(
+async def _auth_postprocess(
     request: Request,
-    principal: ApiKeyPrincipal = Depends(get_api_key_principal),
+    principal: ApiKeyPrincipal,
 ) -> ApiKeyPrincipal:
-    """Combined dependency: authenticate API Key then enforce rate limit.
+    """Shared post-auth work: rate limit + request.state + call context.
 
-    Runs after the request hits /api/v1/ext/* routes.
-    1. Validates API Key (via get_api_key_principal — FastAPI-injected)
-    2. Checks rate limit against Redis sliding window
-    3. Stores metadata on request.state for downstream middleware
-    4. Stashes an ExtCallContext on the ContextVar for phase-2 logging
+    ``auth_and_rate_limit`` and its relaxed sibling both run this after
+    the API Key principal is resolved.
     """
     # Rate limit check
     allowed, remaining, reset_ts = await check_rate_limit(
@@ -92,12 +66,9 @@ async def auth_and_rate_limit(
     # Stash call context for phase-2 token backfill (agent path) and
     # middleware fallback (error path). asyncio.create_task copies the
     # context, so background _run() tasks also see this.
-    auth_mode = "callback" if principal.user_info_url else "legacy"
-    user_sub = _split_user_sub(principal) if auth_mode == "callback" else ""
     set_ext_call_context(ExtCallContext(
         api_key_id=principal.key_id,
         owner_user_id=principal.owner_user_id,
-        user_sub=user_sub,
         endpoint=_extract_endpoint(request),
         request_id=getattr(request.state, "request_id", "") or "",
         start_time_ms=int(time.time() * 1000),
@@ -106,13 +77,53 @@ async def auth_and_rate_limit(
     return principal
 
 
+async def auth_and_rate_limit(
+    request: Request,
+    principal: ApiKeyPrincipal = Depends(get_api_key_principal),
+) -> ApiKeyPrincipal:
+    """Combined dependency: authenticate API Key then enforce rate limit.
+
+    Runs after the request hits /api/v1/ext/* routes.
+    1. Validates API Key (via get_api_key_principal — FastAPI-injected)
+    2. Checks rate limit against Redis sliding window
+    3. Stores metadata on request.state for downstream middleware
+    4. Stashes an ExtCallContext on the ContextVar for phase-2 logging
+    """
+    return await _auth_postprocess(request, principal)
+
+
+async def auth_and_rate_limit_allow_unbound(
+    request: Request,
+    principal: ApiKeyPrincipal = Depends(get_api_key_principal_allow_unbound),
+) -> ApiKeyPrincipal:
+    """Relaxed sibling of ``auth_and_rate_limit`` for self-service
+    authorization endpoints（client 首绑门页 / 授权卡片提交）。
+
+    唯一差异：身份映射未建立（EXT_USER_NOT_BOUND）不拒绝——否则未绑定
+    用户永远到不了授权端点（鸡生蛋）。API Key / introspection / 限流
+    校验完全一致。
+    """
+    return await _auth_postprocess(request, principal)
+
+
 # Register sub-routers with combined auth + rate limit
-from app.api.v1.ext import agents, files, tasks, workflows  # noqa: E402, F401
+from app.api.v1.ext import (  # noqa: E402, F401
+    agents,
+    files,
+    my_app_authorizations,
+    tasks,
+    userinfo,  # noqa: E402, F401
+    voice,
+    workflows,
+)
 
 router.include_router(agents.router, prefix="")  # type: ignore[has-type]
 router.include_router(files.router, prefix="")  # type: ignore[has-type]
 router.include_router(workflows.router, prefix="")  # type: ignore[has-type]
 router.include_router(tasks.router, prefix="")  # type: ignore[has-type]
+router.include_router(userinfo.router, prefix="")  # type: ignore[has-type]
+router.include_router(voice.router, prefix="")  # type: ignore[has-type]
+router.include_router(my_app_authorizations.router, prefix="")  # type: ignore[has-type]
 
 
 class ExtApiStatsMiddleware(BaseHTTPMiddleware):
@@ -159,10 +170,8 @@ class ExtApiStatsMiddleware(BaseHTTPMiddleware):
                 from app.services.execution_log_service import ExecutionLogService
 
                 await ExecutionLogService.write_log(
-                    user_id=f"{ctx.owner_user_id}:{ctx.user_sub}" if ctx.user_sub else ctx.owner_user_id,
+                    user_id=ctx.owner_user_id,
                     api_key_id=ctx.api_key_id,
-                    user_sub=ctx.user_sub,
-                    visitor_id=ctx.visitor_id,
                     endpoint=ctx.endpoint,
                     request_id=ctx.request_id,
                     status=status,
@@ -180,12 +189,6 @@ class ExtApiStatsMiddleware(BaseHTTPMiddleware):
             response.headers["X-RateLimit-Reset"] = str(
                 getattr(request.state, "rate_reset", 0)
             )
-
-        # Surface stale introspection fallback (AC7): when the partner
-        # introspection endpoint was unreachable and we degraded to a
-        # stale cached result, flag it so clients can retry later.
-        if is_introspect_stale():
-            response.headers["X-User-Auth-Stale"] = "true"
 
         return response
 
@@ -215,4 +218,13 @@ def _extract_endpoint(request: Request) -> str:
         return "tasks:read"
     if "/sessions/" in path and "/files" in path:
         return "sessions:files"
+    if path.endswith("/voice/ticket"):
+        return "voice:ticket"
+    if path.endswith("/voice/status"):
+        return "voice:status"
+    if "/my-app-authorizations" in path:
+        # bootstrap/PUT 为首绑路径（relaxed 鉴权），单独归类便于审计
+        if request.method == "PUT":
+            return "authorizations:bind"
+        return "authorizations:read"
     return f"{request.method.lower()}:unknown"

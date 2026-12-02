@@ -1,30 +1,18 @@
-"""Conversation context management and compression.
+"""Conversation context utilities.
 
 Provides utilities for:
-- Estimating token counts for message lists
-- Compressing conversation history when approaching context window limits
+- Estimating token counts for message lists (CJK-corrected, usage-aware)
 - Looking up a model's context-window size
-
-Integrated into the REACT loop so the LLM never exceeds its context
-window during multi-step reasoning or long conversations.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import (
-    AIMessage,
-    BaseMessage,
-    HumanMessage,
-    SystemMessage,
-    ToolMessage,
-)
-import structlog
-
-logger = structlog.get_logger(__name__)
+from langchain_core.messages import BaseMessage
 
 # ---------------------------------------------------------------------------
 # Default model context windows (tokens)
@@ -42,12 +30,7 @@ _CONTEXT_WINDOWS: dict[str, int] = {
     "claude-4": 200000,
 }
 
-# Default compression settings
 _DEFAULT_MAX_TOKENS = 128000
-_DEFAULT_RESERVED_TOKENS = 4000  # Reserve space for the LLM response
-_DEFAULT_COMPRESSION_THRESHOLD = 0.7  # Trigger at 70 % of limit
-_DEFAULT_KEEP_MESSAGES = 10  # Keep this many most recent messages verbatim
-_MAX_COMPRESS_DEPTH = 5  # Limit recursion depth to prevent infinite loops
 
 
 # ---------------------------------------------------------------------------
@@ -55,23 +38,75 @@ _MAX_COMPRESS_DEPTH = 5  # Limit recursion depth to prevent infinite loops
 # ---------------------------------------------------------------------------
 
 
+# CJK 字符区段(汉字 + 全角标点 + 假名/谚文兼容区):这些字符在主流
+# tokenizer 下约 0.6~1.0 token/字,而 len//4 的 0.25 token/字会低估 2~4 倍,
+# 导致中文会话的压缩阈值判断系统性偏晚(真实 token 早已逼近窗口,账面
+# 却显示安全)。取 0.75 token/字作中间偏保守值——宁可稍早压缩,不可迟到。
+_CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
+
+
 def estimate_tokens(text: str) -> int:
     """Estimate token count for a string.
 
-    Uses ~4 characters per token as a rough heuristic.  Works reasonably
-    well for mixed Chinese/English content without pulling in a tokenizer
-    library.
+    Lightweight heuristic without a tokenizer dependency: ASCII content uses
+    ~4 chars/token; CJK characters (Chinese text, full-width punctuation)
+    count 0.75 token each — plain ``len//4`` underestimates Chinese 2-4×,
+    which historically delayed compression decisions until the real prompt
+    had already exceeded the model window.
     """
-    return max(1, len(text) // 4)
+    if not text:
+        return 0
+    if text.isascii():
+        return max(1, len(text) // 4)
+    cjk = len(_CJK_RE.findall(text))
+    other = len(text) - cjk
+    return max(1, int(cjk * 0.75 + other * 0.25))
+
+
+# Rough per-image vision-token estimate used when a message carries multimodal
+# image blocks. Providers charge by tiles/resolution (roughly 700-3000 tokens
+# for a ~2K-edge image); a mid value keeps compression decisions sane without
+# counting the base64 payload (which would inflate estimates ~100×).
+_IMAGE_BLOCK_TOKEN_ESTIMATE = 1200
+
+
+def _estimate_block_content_tokens(content: Any) -> int:
+    """Estimate tokens for a multimodal (list-of-blocks) content.
+
+    Text blocks count normally; image blocks count as a fixed per-image
+    estimate (base64 payload itself is never counted); unknown block types
+    fall back to their string repr (e.g. audio/file blocks carry small refs).
+    """
+    tokens = 0
+    for block in content:
+        if isinstance(block, dict):
+            btype = block.get("type", "")
+            if btype == "text":
+                tokens += estimate_tokens(str(block.get("text", "")))
+            elif btype == "image_url":
+                tokens += _IMAGE_BLOCK_TOKEN_ESTIMATE
+            else:
+                tokens += estimate_tokens(str(block))
+        else:
+            tokens += estimate_tokens(str(block))
+    return tokens
 
 
 def estimate_message_tokens(message: BaseMessage | dict[str, Any]) -> int:
-    """Estimate token count for a single message (LangChain or dict)."""
+    """Estimate token count for a single message (LangChain or dict).
+
+    Multimodal list content goes through :func:`_estimate_block_content_tokens`
+    — image blocks are estimated per-image instead of by base64 length, so
+    vision messages don't blow past the oversized-tool-result guard.
+    """
     if isinstance(message, dict):
-        content = str(message.get("content", ""))
+        content = message.get("content", "")
     else:
-        content = str(message.content)
-    tokens = estimate_tokens(content)
+        content = message.content
+    if isinstance(content, list):
+        tokens = _estimate_block_content_tokens(content)
+    else:
+        tokens = estimate_tokens(str(content))
     tokens += 4  # approximate metadata overhead (role, etc.)
     return tokens
 
@@ -83,6 +118,49 @@ def estimate_messages_tokens(
     return sum(estimate_message_tokens(m) for m in messages)
 
 
+def estimate_context_tokens(messages: Sequence[Any], *, prefer_usage: bool = True) -> int:
+    """Estimate the current context size using the model's real token count.
+
+    Prefers the ``input_tokens`` recorded on the **last** AIMessage's
+    ``usage_metadata`` — this is the exact token count the model provider
+    computed for its last invocation (far more accurate than ``len//4``,
+    especially for Chinese text). Messages appended *after* that AIMessage
+    (new tool results / user input) are estimated with ``len//4``.
+
+    Falls back to full ``estimate_messages_tokens`` when there is no AIMessage
+    yet (first turn), when ``usage_metadata`` is missing, or when
+    ``prefer_usage=False`` — the usage base describes the prompt of a past
+    invocation, so it is only valid while the messages preceding (and
+    including) that AIMessage are unchanged. Compression replaces/trims
+    history in place; callers must pass ``prefer_usage=False`` for lists
+    produced by compression, otherwise the stale (larger) base keeps
+    inflating every subsequent budget check until the next real call.
+    """
+    from langchain_core.messages import AIMessage
+
+    # Find the last AIMessage with usage_metadata.
+    last_ai_idx = -1
+    base_input_tokens = 0
+    if prefer_usage:
+        for i in range(len(messages) - 1, -1, -1):
+            m = messages[i]
+            if isinstance(m, AIMessage):
+                um = getattr(m, "usage_metadata", None)
+                if isinstance(um, dict) and um.get("input_tokens"):
+                    last_ai_idx = i
+                    base_input_tokens = int(um["input_tokens"])
+                break
+
+    if last_ai_idx < 0:
+        # No usable AIMessage usage (or invalidated by compression)
+        # → full estimate.
+        return estimate_messages_tokens(messages)
+
+    # Tokens for messages after the last AIMessage (new additions).
+    new_tokens = sum(estimate_message_tokens(m) for m in messages[last_ai_idx + 1:])
+    return base_input_tokens + new_tokens
+
+
 # ---------------------------------------------------------------------------
 # Context window helpers
 # ---------------------------------------------------------------------------
@@ -91,9 +169,7 @@ def estimate_messages_tokens(
 def get_context_window(model: str) -> int:
     """Return the context window size for a given model name.
 
-    Uses the hardcoded ``_CONTEXT_WINDOWS`` table.  For ``model_``
-    (ULID) references, pass a pre-resolved window via
-    :func:`get_context_window_async`'s ``model_window`` parameter.
+    Uses the hardcoded ``_CONTEXT_WINDOWS`` table.
     """
     for prefix, window in _CONTEXT_WINDOWS.items():
         if model.startswith(prefix):
@@ -101,182 +177,7 @@ def get_context_window(model: str) -> int:
     return _DEFAULT_MAX_TOKENS
 
 
-async def get_context_window_async(
-    model_ref: str,
-    *,
-    model_window: int | None = None,
-) -> int:
-    """Return the context window for ``model_ref``.
-
-    The harness has no database access.  When the host application has
-    already resolved the model document (e.g. by looking up the models
-    collection), it can pass the window via ``model_window`` and the
-    lookup is a simple return.
-
-    Otherwise the hardcoded ``_CONTEXT_WINDOWS`` table is consulted.
-    """
-    if model_window is not None:
-        return int(model_window)
-    return get_context_window(model_ref)
-
-
 def extract_model_name(llm: BaseChatModel) -> str:
     """Extract the model name from a LangChain chat model instance."""
     model: str = getattr(llm, "model_name", None) or getattr(llm, "model", "") or ""
     return model
-
-
-# ---------------------------------------------------------------------------
-# Compression
-# ---------------------------------------------------------------------------
-
-
-def should_compress(
-    messages: list[BaseMessage],
-    model: str,
-    threshold: float = _DEFAULT_COMPRESSION_THRESHOLD,
-    reserved_tokens: int = _DEFAULT_RESERVED_TOKENS,
-    context_window: int | None = None,
-) -> bool:
-    """Check whether the message list exceeds the compression threshold.
-
-    Args:
-        messages: Full message list to evaluate.
-        model: Model name (used to look up context window).
-        threshold: Fraction of context window that triggers compression.
-        reserved_tokens: Tokens to reserve for the LLM response.
-        context_window: Optional override for context window size.
-            When provided, used instead of the hardcoded table lookup.
-
-    Returns:
-        True if compression should be applied.
-    """
-    if context_window is not None:
-        max_tokens = context_window - reserved_tokens
-    else:
-        max_tokens = get_context_window(model) - reserved_tokens
-    estimated = estimate_messages_tokens(messages)
-    return estimated > max_tokens * threshold
-
-
-def compress_messages(
-    messages: list[BaseMessage],
-    model: str = "gpt-4o-mini",
-    keep_last: int = _DEFAULT_KEEP_MESSAGES,
-    _depth: int = 0,
-    context_window: int | None = None,
-) -> list[BaseMessage]:
-    """Compress conversation history when approaching context window limits.
-
-    Strategy:
-    1. Keep the most recent ``keep_last`` messages verbatim.
-    2. Compress older messages into a single ``SystemMessage`` summary.
-    3. If the compressed result is still too large, recurse with a
-       smaller ``keep_last``.
-
-    Args:
-        messages: Full message list to compress.
-        model: Model name for context window lookup.
-        keep_last: Number of most recent messages to preserve verbatim.
-        _depth: Internal recursion depth counter.
-        context_window: Optional override for context window size.
-
-    Returns:
-        Compressed (usually shorter) message list.
-    """
-    if not should_compress(messages, model, context_window=context_window):
-        return list(messages)
-
-    if len(messages) <= keep_last:
-        return list(messages)
-
-    if _depth >= _MAX_COMPRESS_DEPTH:
-        logger.warning("context_max_depth_reached", depth=_depth)
-        # Force-trim: keep only the most recent messages
-        return list(messages[-keep_last:])
-
-    # Split: older messages to compress, recent messages to keep
-    to_compress = messages[:-keep_last]
-    recent = messages[-keep_last:]
-
-    # Build a summary from the older messages
-    summary = _build_summary(to_compress)
-    compressed: list[BaseMessage] = [
-        SystemMessage(content=f"[对话历史摘要]\n{summary}"),
-        *recent,
-    ]
-
-    # Recurse if still over threshold
-    if should_compress(compressed, model, context_window=context_window):
-        logger.info("context_recursive_compress", keep_last=keep_last)
-        # Reduce keep_last by at least 1 each recursion to guarantee progress
-        next_keep = max(keep_last - 1, 1)
-        return compress_messages(
-            compressed, model, next_keep, _depth=_depth + 1,
-            context_window=context_window,
-        )
-
-    logger.info(
-        "context_compressed",
-        original=len(messages),
-        compressed=len(compressed),
-    )
-    return compressed
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-
-def _build_summary(messages: list[BaseMessage]) -> str:
-    """Build a compact text summary from a list of messages.
-
-    Extracts role + content for each message.  Long messages are
-    truncated to keep the summary itself concise.
-    """
-    parts: list[str] = []
-    for m in messages:
-        role = _get_role_label(m)
-        content = _get_content_preview(m)
-        # Truncate each entry to 300 chars max so the summary
-        # itself doesn't blow up the context window
-        if len(content) > 300:
-            content = content[:300] + "..."
-        parts.append(f"[{role}] {content}")
-    return "\n".join(parts)
-
-
-def _get_role_label(message: BaseMessage | dict[str, Any]) -> str:
-    """Return a human-readable role label."""
-    if isinstance(message, dict):
-        role_map = {
-            "user": "用户",
-            "assistant": "助手",
-            "tool": "工具结果",
-            "system": "系统",
-        }
-        return role_map.get(message.get("role", ""), "未知")
-    if isinstance(message, HumanMessage):
-        return "用户"
-    if isinstance(message, AIMessage):
-        return "助手"
-    if isinstance(message, ToolMessage):
-        return "工具结果"
-    if isinstance(message, SystemMessage):
-        return "系统"
-    return "未知"
-
-
-def _get_content_preview(message: BaseMessage | dict[str, Any]) -> str:
-    """Extract content text, truncating long tool results."""
-    if isinstance(message, dict):
-        content = str(message.get("content", ""))
-        role = message.get("role", "")
-    else:
-        content = str(message.content)
-        role = "tool" if isinstance(message, ToolMessage) else ""
-
-    if role == "tool" and len(content) > 200:
-        return content[:200] + "..."
-    return content

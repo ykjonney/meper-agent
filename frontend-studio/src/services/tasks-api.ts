@@ -117,6 +117,7 @@ export interface Checkpoint {
     options?: string[]
     timeout_ms?: number
     timeout_action?: string
+    view?: { sections?: unknown[] }
   }
   timeout_deadline?: string | null
   timeout_action: string
@@ -125,12 +126,16 @@ export interface Checkpoint {
 export interface TaskSummary {
   id: string
   workflow_id: string
+  /** 双目标：agent_id 非空 = agent 任务（此时 workflow_id 为空串） */
+  agent_id: string
   workflow_version: string
   status: TaskStatusValue
   input: Record<string, unknown>
   output?: Record<string, unknown> | null
   parent_task_id?: string | null
   created_by: string
+  /** 后端 join 的创建者友好名（用户名/agent 名），空串=已删除等兜底场景 */
+  created_by_name?: string
   created_by_type: string
   version: number
   error?: TaskError | null
@@ -176,7 +181,10 @@ export interface TaskStats {
 }
 
 export interface TaskCreatePayload {
-  workflow_id: string
+  /** 与 agent_id 互斥（恰好其一）；后端 schema 校验 */
+  workflow_id?: string
+  /** agent 任务目标：与 workflow_id 互斥（恰好其一） */
+  agent_id?: string
   input: Record<string, unknown>
   scheduled_at?: string | null
 }
@@ -198,6 +206,10 @@ export interface TaskIntervenePayload {
   reason?: string
   comment?: CommentValue
   version: number
+  /** rewind 专用：回退到的目标节点（必须是已执行过的节点） */
+  target_node_id?: string
+  /** rewind 可选：覆盖变量池的输入值（merge 语义） */
+  variables?: Record<string, unknown>
 }
 
 export interface TaskInterveneResponse {
@@ -249,6 +261,10 @@ export interface NodeTimelineEntry {
   tool_name?: string
   args?: Record<string, unknown>
   id?: string
+  /** 工具执行状态（tool_result）——结构化判错依据，优先于文本嗅探 */
+  status?: 'success' | 'error'
+  /** 关联 tool_call 的 id（配对用） */
+  tool_call_id?: string
 }
 
 export interface NodeTimelineResponse {

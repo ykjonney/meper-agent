@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class _Base(BaseModel):
@@ -56,10 +56,16 @@ class TextEvent(_Base):
     ``final_answer``) reflects that the content is any assistant text block —
     a transitional remark before a tool call, a post-tool summary, or the
     terminal answer — not necessarily the final reply.
+
+    ``final=True`` marks the terminal answer: the LLM response carried no
+    tool calls, so the agentic loop routes to END here and this text is the
+    final reply. This is the authoritative signal for the frontend to fold
+    the process card and treat the text as the answer body.
     """
 
     type: Literal["text"] = "text"
     content: str
+    final: bool = False
 
 
 class ToolCallStartEvent(_Base):
@@ -85,6 +91,16 @@ class ToolResultEvent(_Base):
     tool_name: str
     content: str
     status: Literal["success", "error"] = "success"
+    tool_call_id: str = ""
+    """The LLM-assigned id linking this result to its tool_call.
+
+    Persisted so ``recall_tool_result`` can retrieve the full original
+    content by id after context compression has truncated the in-context
+    copy. Empty for results produced before this field was added.
+    """
+    duration_ms: int = 0
+    """Per-tool wall time in ms（适配器 on_tool_start/end 计时）——
+    过程卡步骤行「执行命令 git status  0.4s」的数据源；0 = 旧数据无计时。"""
 
 
 class InterruptEvent(_Base):
@@ -99,7 +115,10 @@ class InterruptEvent(_Base):
     a question/options card using ``question``/``options``/``fields``;
     ``workflow_confirmation`` (confirm_workflow) renders a workflow
     confirmation card using ``workflow_name``/``workflow_description``/
-    ``input_preview``.
+    ``input_preview``; ``app_authorization`` (request_app_authorization)
+    renders an authorization form card using ``app_id``/``app_name``/``reason``
+    — the host binds credentials via the authorization API (never via chat)
+    and then resumes.
 
     When ``kind == "clarification"`` and ``fields`` is non-empty, the host
     should render a structured form (one input per field) instead of a
@@ -109,7 +128,9 @@ class InterruptEvent(_Base):
     """
 
     type: Literal["interrupt"] = "interrupt"
-    kind: Literal["clarification", "workflow_confirmation"] = "clarification"
+    kind: Literal[
+        "clarification", "workflow_confirmation", "app_authorization", "plan"
+    ] = "clarification"
     # clarification fields (ask_clarification)
     question: str = ""
     clarification_type: str = "missing_info"
@@ -120,6 +141,12 @@ class InterruptEvent(_Base):
     workflow_name: str = ""
     workflow_description: str = ""
     input_preview: dict[str, Any] | None = None
+    # app_authorization fields (request_app_authorization)
+    app_id: str = ""
+    app_name: str = ""
+    reason: str = ""
+    # plan fields (propose_plan)：完整计划 markdown，前端渲染计划审批卡
+    plan: str = ""
     interrupt_id: str = ""
 
 
@@ -129,9 +156,16 @@ class ErrorEvent(_Base):
     type: Literal["error"] = "error"
     message: str
     source: Literal["llm", "tool", "graph"]
+    code: str = Field(
+        default="",
+        description="稳定机器码（source=llm 时为 LLM_* 枚举值，"
+        "见 app.utils.llm_errors.LLMErrorCode；其余 source 为空）。"
+        "前端/渠道按 code 决策（本地化文案、是否重试/熔断），不解析 message。",
+    )
 
 
-type AppEvent = (
+# 传统 Union 别名（非 PEP695 `type X = ...`）——Cython 编译管线暂不支持新语法。
+AppEvent = (
     ThinkingDeltaEvent
     | ThinkingEvent
     | TextDeltaEvent

@@ -5,12 +5,23 @@ from fastapi import APIRouter, Depends, File, Query, UploadFile
 
 from app.core.security import get_current_user, require_permission
 from app.schemas.knowledge_base import (
+    KbChunkItem,
+    KbDocumentItem,
+    KbDocumentListResponse,
     KbFileResponse,
     KbFileTreeNode,
     KbFileTreeResponse,
     KbFileUpdate,
+    KbSearchRequest,
+    KbSearchResponse,
+    KbSearchResultItem,
     KbUploadErrorItem,
     KbUploadResponse,
+    KbWikiFilesResponse,
+    KbWikiLintIssue,
+    KbWikiLintResponse,
+    KbWikiLintStats,
+    KbWikiSourceItem,
     KnowledgeBaseCreate,
     KnowledgeBaseListResponse,
     KnowledgeBaseResponse,
@@ -31,6 +42,12 @@ def _doc_to_response(doc: dict) -> KnowledgeBaseResponse:
         id=doc["_id"],
         name=doc.get("name", ""),
         description=doc.get("description", ""),
+        type=doc.get("type", "tree"),
+        embedding_model_id=doc.get("embedding_model_id", ""),
+        builder_model_id=doc.get("builder_model_id", ""),
+        last_build_status=doc.get("last_build_status", ""),
+        last_build_at=doc.get("last_build_at", ""),
+        last_build_error=doc.get("last_build_error", ""),
         owner_user_id=doc.get("owner_user_id", ""),
         status=doc.get("status", "active"),
         file_count=doc.get("file_count", 0),
@@ -62,11 +79,13 @@ async def create_kb(
     body: KnowledgeBaseCreate,
     user: UserResponse = Depends(require_permission("knowledge:write")),
 ) -> KnowledgeBaseResponse:
-    """Create a new (empty) Markdown knowledge base."""
+    """Create a new knowledge base (tree or vector type)."""
     doc = await KnowledgeBaseService.create_kb(
         name=body.name,
         description=body.description,
         owner_user_id=user.id,
+        type=body.type,
+        builder_model_id=body.builder_model_id,
     )
     return _doc_to_response(doc)
 
@@ -133,7 +152,10 @@ async def update_kb(
     from app.core.errors import NotFoundError
 
     doc = await KnowledgeBaseService.update_kb(
-        kb_id, name=body.name, description=body.description
+        kb_id,
+        name=body.name,
+        description=body.description,
+        builder_model_id=body.builder_model_id,
     )
     if doc is None:
         raise NotFoundError(code="KB_NOT_FOUND", message=f"知识库 {kb_id} 不存在")
@@ -276,14 +298,24 @@ async def delete_kb_file(
 async def upload_documents(
     kb_id: str,
     files: list[UploadFile] = File(
-        ..., description="Markdown 文件（支持多文件/文件夹上传，保留相对路径）"
+        ..., description="文件（tree KB: .md；vector KB: pdf/docx/md/txt；支持多文件/文件夹）"
     ),
-    _: UserResponse = Depends(require_permission("knowledge:write")),
+    chunk_strategy: str = Query(
+        "recursive",
+        description="切分策略: recursive（默认，递归 token 切分）/ structure（按文档结构切分）",
+    ),
+    user: UserResponse = Depends(require_permission("knowledge:write")),
 ) -> KbUploadResponse:
-    """Upload one or more ``.md`` files into the KB directory.
+    """Upload one or more files into the KB.
 
-    Folder upload is supported: the browser sends relative paths in
-    ``filename`` (e.g. ``notes/api.md``), which are preserved on disk.
+    - tree KB: ``.md`` files written to the directory (relative paths preserved).
+    - vector KB: original stored via FileRef, a pending KnowledgeDocument is
+      created per file, and async indexing is dispatched.
+
+    ``chunk_strategy`` selects the chunking strategy for vector KB documents:
+    ``recursive`` (default, token-based) or ``structure`` (split by document
+    structure — Markdown headers / HTML tags / Word heading styles). File types
+    without recognizable structure gracefully fall back to ``recursive``.
     """
     payload: list[tuple[str, bytes]] = []
     for f in files:
@@ -293,8 +325,303 @@ async def upload_documents(
         raw = await f.read()
         payload.append((rel, raw))
 
-    result = await KnowledgeBaseService.upload_files(kb_id, payload)
+    result = await KnowledgeBaseService.upload_files(
+        kb_id, payload, uploaded_by=user.id, chunk_strategy=chunk_strategy
+    )
     return KbUploadResponse(
         created=result["created"],
         errors=[KbUploadErrorItem(**e) for e in result["errors"]],
+        document_ids=result.get("document_ids", []),
     )
+
+
+# ── Vector KB: document management + retrieval ──────────────────────────
+
+
+async def _require_vector_kb(kb_id: str) -> dict:
+    """Fetch a KB and ensure it is vector-typed; raise otherwise."""
+    from app.core.errors import NotFoundError, ValidationError
+
+    doc = await KnowledgeBaseService.get_kb(kb_id)
+    if doc is None:
+        raise NotFoundError(code="KB_NOT_FOUND", message=f"知识库 {kb_id} 不存在")
+    if doc.get("type", "tree") != "vector":
+        raise ValidationError(
+            code="KB_NOT_VECTOR",
+            message=f"知识库 {kb_id} 不是 vector 类型，不支持此操作",
+        )
+    return doc
+
+
+@router.get(
+    "/{kb_id}/documents",
+    response_model=KbDocumentListResponse,
+    summary="List documents in a vector KB",
+    responses={
+        403: {"description": "Forbidden — knowledge:read required"},
+        404: {"description": "Knowledge base not found"},
+    },
+)
+async def list_documents(
+    kb_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    _: UserResponse = Depends(require_permission("knowledge:read")),
+) -> KbDocumentListResponse:
+    """List documents (with indexing status) in a vector KB."""
+    from app.services.knowledge_document_service import KnowledgeDocumentService
+
+    await _require_vector_kb(kb_id)
+    docs, total = await KnowledgeDocumentService.list_by_kb(kb_id, page, page_size)
+    return KbDocumentListResponse(
+        items=[
+            KbDocumentItem(
+                id=d.id,
+                name=d.name,
+                file_type=d.file_type,
+                file_size=d.file_size,
+                parse_status=d.parse_status,
+                parse_progress=d.parse_progress,
+                parse_error=d.parse_error,
+                chunk_count=d.chunk_count,
+                chunk_strategy=d.chunk_strategy,
+                created_at=d.created_at,
+                updated_at=d.updated_at,
+            )
+            for d in docs
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.delete(
+    "/{kb_id}/documents/{doc_id}",
+    status_code=204,
+    summary="Delete a document from a vector KB",
+    responses={
+        403: {"description": "Forbidden — knowledge:write required"},
+        404: {"description": "Knowledge base or document not found"},
+    },
+)
+async def delete_document(
+    kb_id: str,
+    doc_id: str,
+    _: UserResponse = Depends(require_permission("knowledge:write")),
+) -> None:
+    """Delete a document: removes its Qdrant points + metadata record."""
+    from app.core.errors import NotFoundError
+    from app.engine.kb.vector import store as kb_vector_store
+    from app.services.knowledge_document_service import KnowledgeDocumentService
+
+    await _require_vector_kb(kb_id)
+    doc = await KnowledgeDocumentService.get(doc_id)
+    if doc is None or doc.knowledge_base_id != kb_id:
+        raise NotFoundError(
+            code="DOC_NOT_FOUND", message=f"文档 {doc_id} 不存在"
+        )
+    try:
+        await kb_vector_store.delete_by_doc(doc_id)
+    except Exception:
+        # Qdrant purge failure shouldn't block metadata deletion, but we log
+        # it so orphan vectors can be traced (they cause cross-doc leakage
+        # in search results if left behind).
+        import logging as _logging
+
+        _logging.getLogger(__name__).exception(
+            "qdrant_delete_failed_doc_orphan", extra={"doc_id": doc_id, "kb_id": kb_id}
+        )
+    await KnowledgeDocumentService.delete(doc_id)
+    # Refresh KB stats so the list view's file count/size stays accurate.
+    await KnowledgeBaseService.recompute_vector_stats(kb_id)
+
+
+@router.post(
+    "/{kb_id}/documents/{doc_id}/reindex",
+    summary="Re-index a failed/stale document",
+    responses={
+        403: {"description": "Forbidden — knowledge:write required"},
+        404: {"description": "Knowledge base or document not found"},
+    },
+)
+async def reindex_document(
+    kb_id: str,
+    doc_id: str,
+    _: UserResponse = Depends(require_permission("knowledge:write")),
+) -> dict:
+    """Re-dispatch the indexing task for a document (e.g. after a failure)."""
+    from app.core.errors import NotFoundError
+    from app.services.kb_service import _dispatch_index_task
+    from app.services.knowledge_document_service import KnowledgeDocumentService
+
+    await _require_vector_kb(kb_id)
+    doc = await KnowledgeDocumentService.get(doc_id)
+    if doc is None or doc.knowledge_base_id != kb_id:
+        raise NotFoundError(
+            code="DOC_NOT_FOUND", message=f"文档 {doc_id} 不存在"
+        )
+    await KnowledgeDocumentService.update_status(doc_id, "pending", progress=0, error="")
+    _dispatch_index_task(doc_id)
+    return {"status": "dispatched", "doc_id": doc_id}
+
+
+@router.get(
+    "/{kb_id}/documents/{doc_id}/chunks",
+    response_model=list[KbChunkItem],
+    summary="View a document's parsed chunks (read-only)",
+    responses={
+        403: {"description": "Forbidden — knowledge:read required"},
+        404: {"description": "Knowledge base or document not found"},
+    },
+)
+async def get_document_chunks(
+    kb_id: str,
+    doc_id: str,
+    _: UserResponse = Depends(require_permission("knowledge:read")),
+) -> list[KbChunkItem]:
+    """Fetch the parsed chunk texts of a document (for read-only viewing)."""
+    from app.core.errors import NotFoundError
+    from app.engine.kb.vector import store as kb_vector_store
+    from app.services.knowledge_document_service import KnowledgeDocumentService
+
+    await _require_vector_kb(kb_id)
+    doc = await KnowledgeDocumentService.get(doc_id)
+    if doc is None or doc.knowledge_base_id != kb_id:
+        raise NotFoundError(code="DOC_NOT_FOUND", message=f"文档 {doc_id} 不存在")
+    chunks = await kb_vector_store.get_chunks_by_doc(doc_id)
+    return [KbChunkItem(**c) for c in chunks]
+
+
+@router.post(
+    "/{kb_id}/search",
+    response_model=KbSearchResponse,
+    summary="Retrieval test against a vector KB",
+    responses={
+        403: {"description": "Forbidden — knowledge:read required"},
+        404: {"description": "Knowledge base not found"},
+    },
+)
+async def search_kb(
+    kb_id: str,
+    body: KbSearchRequest,
+    _: UserResponse = Depends(require_permission("knowledge:read")),
+) -> KbSearchResponse:
+    """Run a hybrid (dense+sparse) retrieval + optional rerank for testing."""
+    from app.engine.kb.vector.retriever import retrieve
+
+    await _require_vector_kb(kb_id)
+    results = await retrieve(kb_id, body.query, top_k=body.top_k)
+    return KbSearchResponse(
+        query=body.query,
+        results=[KbSearchResultItem(**r) for r in results],
+    )
+
+
+# ── Wiki mode (llmwiki-style compiled wiki on tree KBs) ─────────────────
+
+
+async def _require_wiki_kb(kb_id: str) -> dict:
+    """Fetch a KB and ensure it is tree-typed (tree == wiki)."""
+    from app.core.errors import NotFoundError, ValidationError
+
+    doc = await KnowledgeBaseService.get_kb(kb_id)
+    if doc is None:
+        raise NotFoundError(code="KB_NOT_FOUND", message=f"知识库 {kb_id} 不存在")
+    if doc.get("type", "tree") != "tree":
+        raise ValidationError(
+            code="KB_NOT_TREE",
+            message=f"知识库 {kb_id} 不是 tree 类型，不支持此操作",
+        )
+    return doc
+
+
+@router.get(
+    "/{kb_id}/wiki/files",
+    response_model=KbWikiFilesResponse,
+    summary="Wiki-mode file view: page tree + source list with status",
+    responses={
+        403: {"description": "Forbidden — knowledge:read required"},
+        404: {"description": "Knowledge base not found"},
+    },
+)
+async def get_wiki_files(
+    kb_id: str,
+    _: UserResponse = Depends(require_permission("knowledge:read")),
+) -> KbWikiFilesResponse:
+    """List wiki pages (tree) and sources (with extraction status)."""
+    from app.core.errors import NotFoundError
+
+    await _require_wiki_kb(kb_id)
+    data = await KnowledgeBaseService.get_wiki_files(kb_id)
+    if data is None:
+        raise NotFoundError(code="KB_NOT_FOUND", message=f"知识库 {kb_id} 不存在")
+    return KbWikiFilesResponse(
+        kb_id=kb_id,
+        wiki=[_dict_to_node(d) for d in data["wiki"]],
+        sources=[KbWikiSourceItem(**s) for s in data["sources"]],
+    )
+
+
+@router.get(
+    "/{kb_id}/wiki/lint",
+    response_model=KbWikiLintResponse,
+    summary="Run wiki hygiene checks",
+    responses={
+        403: {"description": "Forbidden — knowledge:read required"},
+        404: {"description": "Knowledge base not found"},
+    },
+)
+async def lint_wiki(
+    kb_id: str,
+    _: UserResponse = Depends(require_permission("knowledge:read")),
+) -> KbWikiLintResponse:
+    """Same checks as the agent's kb_lint tool, exposed for the UI."""
+    from app.engine.kb.tree.lint import run_lint
+
+    await _require_wiki_kb(kb_id)
+    report = run_lint(kb_id)
+    return KbWikiLintResponse(
+        issues=[KbWikiLintIssue(**i) for i in report["issues"]],
+        stats=KbWikiLintStats(**report["stats"]),
+    )
+
+
+@router.post(
+    "/{kb_id}/wiki/build",
+    summary="Dispatch the one-click wiki build (Celery)",
+    responses={
+        403: {"description": "Forbidden — knowledge:write required"},
+        404: {"description": "Knowledge base not found"},
+        409: {"description": "A build is already running"},
+        422: {"description": "Wiki mode off or builder model unset"},
+    },
+)
+async def build_wiki(
+    kb_id: str,
+    _: UserResponse = Depends(require_permission("knowledge:write")),
+) -> dict:
+    """Run the LLM ingest routine over undigested sources."""
+    from app.core.errors import ConflictError, ValidationError
+
+    doc = await _require_wiki_kb(kb_id)
+    if doc.get("last_build_status") == "running":
+        from app.services.kb_wiki_builder import is_stale_running
+
+        if not is_stale_running(doc):
+            raise ConflictError(
+                code="KB_WIKI_BUILD_RUNNING",
+                message="构建正在进行中，请稍后再试",
+            )
+        # 卡死 claim（worker 被杀后 SIGKILL 未来得及置 failed）——放行重派；
+        # 任务侧原子 claim 仍兜底真正的并发。
+    if not (doc.get("builder_model_id") or "").startswith("model_"):
+        raise ValidationError(
+            code="KB_WIKI_NO_BUILDER_MODEL",
+            message="尚未配置构建模型（builder_model_id），请先在知识库设置中选择",
+        )
+    from app.services.kb_wiki_builder import dispatch_build_task
+
+    dispatch_build_task(kb_id)
+    return {"status": "dispatched", "kb_id": kb_id}
+

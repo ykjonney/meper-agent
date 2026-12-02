@@ -11,12 +11,13 @@ Channel classification mirrors ``execution_stats_service.classify_channel``:
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from loguru import logger
 
 from app.db.mongodb import get_database
+from app.models.base import utc_now
 from app.models.execution_log import ExecutionLog
 
 COLLECTION = "execution_logs"
@@ -26,12 +27,20 @@ CHANNEL_INTERNAL = "internal"
 CHANNEL_API_KEY = "api_key"
 CHANNEL_IM = "im"
 
+# get_stats 聚合的固定渠道集。
+_PRIMARY_CHANNELS = (CHANNEL_INTERNAL, CHANNEL_API_KEY, CHANNEL_IM)
+
 
 def classify_channel(user_id: str) -> str:
-    """Classify a user_id into an access channel.
+    """Classify a user_id into an access channel (fallback heuristic).
 
     Priority: ``channel:`` prefix → im; bare ``user_`` (no colon) → internal;
+    ``mcptok_`` prefix → api_key (v3 遗留的通用 token id);
     anything else with a colon → api_key.
+
+    注意：v4 起外部终端用户的 user_id 是 platform_user_id（纯 ``user_`` id），
+    形态与内部用户无法区分——渠道判定必须优先用显式信号（``api_key_id``
+    非空 → api_key，见 write_log），本函数仅作无显式信号时的兜底。
     """
     if not user_id:
         return CHANNEL_INTERNAL
@@ -39,6 +48,8 @@ def classify_channel(user_id: str) -> str:
         return CHANNEL_IM
     if user_id.startswith("user_") and ":" not in user_id:
         return CHANNEL_INTERNAL
+    if user_id.startswith("mcptok_"):
+        return CHANNEL_API_KEY
     if ":" in user_id:
         return CHANNEL_API_KEY
     return CHANNEL_INTERNAL
@@ -79,14 +90,10 @@ class ExecutionLogService:
         )
         await col.create_index("session_id", name="idx_xlog_session")
         await col.create_index("request_id", name="idx_xlog_request_id")
-        # API Key 维度查询（服务 API Keys 页面的 /stats /logs /users）。
+        # API Key 维度查询（服务 API Keys 页面的 /stats /logs）。
         await col.create_index(
             [("api_key_id", 1), ("timestamp", -1)],
             name="idx_xlog_key_time",
-        )
-        await col.create_index(
-            [("api_key_id", 1), ("user_sub", 1), ("timestamp", -1)],
-            name="idx_xlog_key_user_time",
         )
         # TTL: timestamp MUST be a BSON date for the TTL monitor to expire docs.
         await col.create_index(
@@ -106,8 +113,6 @@ class ExecutionLogService:
         session_id: str = "",
         request_id: str = "",
         api_key_id: str = "",
-        user_sub: str = "",
-        visitor_id: str = "",
         endpoint: str = "",
         status: str = "success",
         status_code: int = 0,
@@ -116,17 +121,26 @@ class ExecutionLogService:
         input_tokens: int = 0,
         output_tokens: int = 0,
         llm_calls: int = 0,
+        llm_duration_ms: int = 0,
+        tool_duration_ms: int = 0,
+        ttft_ms: int = 0,
+        events: list[dict] | None = None,
     ) -> str | None:
         """Insert one execution-log document.
 
-        Channel (source) is derived from ``user_id``. Failure is logged but
-        never raised — execution logging must not break the user-facing
-        request flow.
+        Channel (source): ``api_key_id`` 非空 → api_key（显式信号优先——v4 起
+        外部终端用户的 user_id 是 platform_user_id，形态与内部用户相同，
+        user_id 启发式无法区分）；否则按 classify_channel 兜底。
+        ``other_duration_ms``（代码/框架延迟）由 latency - llm - tool 推导，
+        clamp ≥ 0（monotonic 时钟与墙钟做差可能轻微为负）。
+        Failure is logged but never raised — execution logging must not
+        break the user-facing request flow.
 
         Returns the inserted document id, or None on failure.
         """
-        source = classify_channel(user_id)
+        source = CHANNEL_API_KEY if api_key_id else classify_channel(user_id)
         channel_id = _extract_channel_id(user_id) if source == CHANNEL_IM else ""
+        other_duration_ms = max(0, latency_ms - llm_duration_ms - tool_duration_ms)
         doc = ExecutionLog(
             source=source,
             user_id=user_id,
@@ -134,17 +148,20 @@ class ExecutionLogService:
             session_id=session_id,
             request_id=request_id,
             api_key_id=api_key_id,
-            user_sub=user_sub,
-            visitor_id=visitor_id,
             endpoint=endpoint,
             channel_id=channel_id,
             status=status,
             status_code=status_code,
             latency_ms=latency_ms,
+            llm_duration_ms=llm_duration_ms,
+            tool_duration_ms=tool_duration_ms,
+            other_duration_ms=other_duration_ms,
+            ttft_ms=ttft_ms,
             total_tokens=total_tokens,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             llm_calls=llm_calls,
+            events=events or [],
         )
         try:
             col = ExecutionLogService._collection()
@@ -153,6 +170,42 @@ class ExecutionLogService:
         except Exception as exc:
             logger.warning("execution_log_write_failed", error=str(exc))
             return None
+
+    # ── One-time data migration ──
+
+    # 与 role_service 的 _MIGRATION_COLLECTION 共用同一标记集合。
+    _MIGRATION_COLLECTION = "schema_migrations"
+    _BACKFILL_MARKER = "backfill_execution_log_source_v1"
+
+    @staticmethod
+    async def backfill_source_channel() -> None:
+        """One-time migration: fix ext-call records misclassified as internal.
+
+        v3→v4 身份模型切换后外部调用的 user_id 从 ``mcptok_*``/带冒号形态
+        变为纯 platform ``user_*`` id，classify_channel 的 user_id 启发式
+        无法再识别（现由 write_log 的 api_key_id 显式信号判定）。本回填把
+        带 api_key_id 却被记成其他渠道的历史记录修正为 api_key。
+
+        Marker-guarded（schema_migrations 集合），每个库只执行一次。
+        """
+        markers = get_database()[ExecutionLogService._MIGRATION_COLLECTION]
+        if await markers.find_one({"_id": ExecutionLogService._BACKFILL_MARKER}) is not None:
+            return
+
+        result = await ExecutionLogService._collection().update_many(
+            {"api_key_id": {"$ne": ""}, "source": {"$ne": CHANNEL_API_KEY}},
+            {"$set": {"source": CHANNEL_API_KEY}},
+        )
+
+        await markers.update_one(
+            {"_id": ExecutionLogService._BACKFILL_MARKER},
+            {"$set": {"executed_at": utc_now().isoformat(), "fixed_docs": result.modified_count}},
+            upsert=True,
+        )
+        if result.modified_count:
+            logger.info(
+                "execution_log_source_backfilled", fixed=result.modified_count,
+            )
 
     # ── Stats (per-channel aggregation) ──
 
@@ -197,6 +250,11 @@ class ExecutionLogService:
                     "output_tokens": {"$sum": "$output_tokens"},
                     "llm_calls": {"$sum": "$llm_calls"},
                     "avg_latency_ms": {"$avg": "$latency_ms"},
+                    # 耗时拆分（旧文档无这些字段，$ifNull 兜底为 0）
+                    "avg_llm_duration_ms": {"$avg": {"$ifNull": ["$llm_duration_ms", 0]}},
+                    "avg_tool_duration_ms": {"$avg": {"$ifNull": ["$tool_duration_ms", 0]}},
+                    "avg_other_duration_ms": {"$avg": {"$ifNull": ["$other_duration_ms", 0]}},
+                    "avg_ttft_ms": {"$avg": {"$ifNull": ["$ttft_ms", 0]}},
                     "success": {"$sum": {"$cond": [{"$eq": ["$status", "success"]}, 1, 0]}},
                     "failed": {"$sum": {"$cond": [{"$ne": ["$status", "success"]}, 1, 0]}},
                 }
@@ -205,11 +263,7 @@ class ExecutionLogService:
         col = ExecutionLogService._collection()
         rows = await col.aggregate(pipeline).to_list(length=10)
 
-        channels = {
-            CHANNEL_INTERNAL: _empty_stats(),
-            CHANNEL_API_KEY: _empty_stats(),
-            CHANNEL_IM: _empty_stats(),
-        }
+        channels = {name: _empty_stats() for name in _PRIMARY_CHANNELS}
         for row in rows:
             name = row["_id"] or CHANNEL_INTERNAL
             if name not in channels:
@@ -220,20 +274,82 @@ class ExecutionLogService:
             channels[name]["output_tokens"] = row.get("output_tokens", 0)
             channels[name]["llm_calls"] = row.get("llm_calls", 0)
             channels[name]["avg_latency_ms"] = round(row.get("avg_latency_ms") or 0, 0)
+            channels[name]["avg_llm_duration_ms"] = round(row.get("avg_llm_duration_ms") or 0, 0)
+            channels[name]["avg_tool_duration_ms"] = round(row.get("avg_tool_duration_ms") or 0, 0)
+            channels[name]["avg_other_duration_ms"] = round(row.get("avg_other_duration_ms") or 0, 0)
+            channels[name]["avg_ttft_ms"] = round(row.get("avg_ttft_ms") or 0, 0)
             channels[name]["success"] = row.get("success", 0)
             channels[name]["failed"] = row.get("failed", 0)
 
         # Totals across the three primary channels.
         totals = _empty_stats()
-        for name in (CHANNEL_INTERNAL, CHANNEL_API_KEY, CHANNEL_IM):
+        # avg_* 是渠道内平均值（$avg），跨渠道不能直接相加——须按调用次数
+        # 加权平均：Σ(calls_i × avg_i) / Σ(calls_i)。其余计数类字段
+        # （calls/tokens/success/failed 等）正常累加。avg 键清单从
+        # _empty_stats 推导（新增平均指标只改一处，不会静默从 totals 消失）。
+        avg_keys = {k for k in _empty_stats() if k.startswith("avg_")}
+        for name in _PRIMARY_CHANNELS:
             ch = channels[name]
             for k, v in ch.items():
-                if isinstance(v, (int, float)):
-                    totals[k] += v
+                if k in avg_keys or not isinstance(v, (int, float)):
+                    continue
+                totals[k] += v
         total_calls = totals["calls"]
+        if total_calls:
+            for k in avg_keys:
+                weighted = sum(
+                    channels[n]["calls"] * channels[n].get(k, 0)
+                    for n in _PRIMARY_CHANNELS
+                )
+                totals[k] = round(weighted / total_calls, 0)
         totals["success_rate"] = round(totals["success"] / total_calls * 100, 1) if total_calls else 0.0
 
         return {"channels": channels, "totals": totals}
+
+    @staticmethod
+    async def get_daily_trend(*, days: int = 7) -> list[dict[str, Any]]:
+        """按日聚合最近 N 天的执行量（调用数 / token / 失败数），缺日补零。
+
+        供仪表盘「Agent 调用趋势」图——execution_logs 的真实按日聚合
+        （区别于任务侧用 created_at 做的近似）。
+        """
+        from datetime import timedelta
+
+        days = max(1, min(days, 90))
+        now = utc_now()
+        start = (now - timedelta(days=days - 1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        pipeline = [
+            {"$match": {"timestamp": {"$gte": start}}},
+            {
+                "$group": {
+                    "_id": {
+                        "$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}
+                    },
+                    "calls": {"$sum": 1},
+                    "tokens": {"$sum": "$total_tokens"},
+                    "failed": {
+                        "$sum": {"$cond": [{"$ne": ["$status", "success"]}, 1, 0]}
+                    },
+                }
+            },
+            {"$sort": {"_id": 1}},
+        ]
+        rows = await ExecutionLogService._collection().aggregate(pipeline).to_list(length=days)
+        by_day = {row["_id"]: row for row in rows}
+
+        result: list[dict[str, Any]] = []
+        for i in range(days):
+            day = (start + timedelta(days=i)).date().isoformat()
+            row = by_day.get(day) or {}
+            result.append({
+                "date": day,
+                "calls": int(row.get("calls", 0) or 0),
+                "tokens": int(row.get("tokens", 0) or 0),
+                "failed": int(row.get("failed", 0) or 0),
+            })
+        return result
 
     # ── List (paginated detail) ──
 
@@ -241,6 +357,7 @@ class ExecutionLogService:
     async def list_logs(
         *,
         source: str | None = None,
+        status: str | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
         start: str | None = None,
@@ -252,6 +369,8 @@ class ExecutionLogService:
         query: dict[str, Any] = {}
         if source:
             query["source"] = source
+        if status:
+            query["status"] = status
         if agent_id:
             query["agent_id"] = agent_id
         if session_id:
@@ -273,8 +392,10 @@ class ExecutionLogService:
 
         col = ExecutionLogService._collection()
         total = await col.count_documents(query)
+        # 投影：带 _id（列表 key + 详情跳转键），排除 events（单条可达
+        # 16KB，列表页不需要——详情端点单独取）。
         cursor = (
-            col.find(query, {"_id": 0})
+            col.find(query, {"events": 0})
             .sort("timestamp", -1)
             .skip((page - 1) * page_size)
             .limit(page_size)
@@ -287,14 +408,24 @@ class ExecutionLogService:
         await _enrich_caller_names(items)
         return items, total
 
+    @staticmethod
+    async def get_log(log_id: str) -> dict | None:
+        """按 _id 取单条执行记录（含 events 过程事件，供详情视图）。"""
+        doc = await ExecutionLogService._collection().find_one({"_id": log_id})
+        if doc is None:
+            return None
+        ts = doc.get("timestamp")
+        if hasattr(ts, "isoformat"):
+            doc["timestamp"] = ts.isoformat()
+        await _enrich_caller_names([doc])
+        return doc
+
     # ── API-Key-scoped queries (服务 API Keys 页面审计) ──
 
     @staticmethod
     async def list_logs_by_api_key(
         api_key_id: str,
         *,
-        user_sub: str | None = None,
-        visitor_id: str | None = None,
         session_id: str | None = None,
         endpoint: str | None = None,
         start: str | None = None,
@@ -304,10 +435,6 @@ class ExecutionLogService:
     ) -> tuple[list[dict], int]:
         """Paginated log query scoped to one API Key."""
         query: dict[str, Any] = {"api_key_id": api_key_id, "source": CHANNEL_API_KEY}
-        if user_sub:
-            query["user_sub"] = user_sub
-        if visitor_id:
-            query["visitor_id"] = visitor_id
         if session_id:
             query["session_id"] = session_id
         if endpoint:
@@ -371,42 +498,6 @@ class ExecutionLogService:
             "calls": r.get("calls", 0),
         }
 
-    @staticmethod
-    async def get_users_summary_by_api_key(
-        api_key_id: str,
-        *,
-        period_days: int = 7,
-    ) -> list[dict[str, Any]]:
-        """Active end-users (by user_sub) ranked by token usage."""
-        cutoff = datetime.now(UTC) - timedelta(days=period_days)
-        pipeline = [
-            {
-                "$match": {
-                    "api_key_id": api_key_id,
-                    "source": CHANNEL_API_KEY,
-                    "user_sub": {"$ne": ""},
-                    "timestamp": {"$gte": cutoff},
-                }
-            },
-            {
-                "$group": {
-                    "_id": "$user_sub",
-                    "total_tokens": {"$sum": "$total_tokens"},
-                    "calls": {"$sum": 1},
-                    "last_seen": {"$max": "$timestamp"},
-                }
-            },
-            {"$sort": {"total_tokens": -1}},
-            {"$limit": 100},
-        ]
-        col = ExecutionLogService._collection()
-        rows = await col.aggregate(pipeline).to_list(length=100)
-        for r in rows:
-            r["user_sub"] = r.pop("_id", "")
-            ts = r.get("last_seen")
-            r["last_seen_at"] = ts.isoformat() if hasattr(ts, "isoformat") else ""
-        return rows
-
 
 def _time_range(start: str | None, end: str | None) -> dict[str, Any] | None:
     """Build a MongoDB datetime range from ISO string bounds, or None."""
@@ -433,6 +524,10 @@ def _empty_stats() -> dict[str, Any]:
         "output_tokens": 0,
         "llm_calls": 0,
         "avg_latency_ms": 0,
+        "avg_llm_duration_ms": 0,
+        "avg_tool_duration_ms": 0,
+        "avg_other_duration_ms": 0,
+        "avg_ttft_ms": 0,
         "success": 0,
         "failed": 0,
     }

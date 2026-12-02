@@ -9,6 +9,47 @@ from app.core.errors import ConflictError, ValidationError
 from app.db.mongodb import get_database
 from app.models.agent import Agent, AgentStatus
 
+# 草稿层（draft 子文档）不携带的字段：身份/生命周期/审计由顶层管辖。
+# draft 副本 = 全量可变配置；publish/archive 合并时按本集合过滤回写。
+_DRAFT_EXCLUDE_KEYS = {
+    "_id", "status", "version", "created_at", "updated_at", "draft",
+    "spawned_by_agent_id", "spawned_by_session_id",
+}
+
+
+async def _resolve_custom_tools(
+    custom_tools: list[dict] | None,
+    custom_tool_ids: list[str] | None,
+    *,
+    encrypt: bool,
+) -> list[dict]:
+    """归一化 custom_tools 绑定,可选加密敏感 user_args 字段。
+
+    优先用 custom_tools(携带 user_args);为空时从 custom_tool_ids 派生
+    (user_args={})以保持向后兼容。``encrypt=True`` 时对 user_args 中标记
+    sensitive 且尚未加密(无 ``enc:`` 前缀)的字段做 AES 加密 —— 已加密的
+    原样保留(前端回显脱敏值时提交回来仍是 ``enc:xxx``,不重复加密)。
+    加密逻辑复用 UserToolService.encrypt_user_args(与工具级凭证配置共用)。
+    """
+    if custom_tools:
+        bindings = [
+            {"tool_id": b.get("tool_id", ""), "user_args": b.get("user_args") or {}}
+            for b in custom_tools
+            if b.get("tool_id")
+        ]
+    else:
+        bindings = [{"tool_id": tid, "user_args": {}} for tid in (custom_tool_ids or [])]
+
+    if not encrypt or not bindings:
+        return bindings
+
+    from app.services.user_tool_service import UserToolService
+
+    for b in bindings:
+        b["user_args"] = await UserToolService.encrypt_user_args(b["tool_id"], b["user_args"])
+    return bindings
+
+
 
 class AgentService:
     """Service layer for Agent operations."""
@@ -27,25 +68,34 @@ class AgentService:
     async def create_agent(
         name: str,
         description: str = "",
-        prompt_slots: dict[str, str] | None = None,
+        system_prompt: str = "",
         skill_ids: list[str] | None = None,
         mcp_connection_ids: list[str] | None = None,
         builtin_config: list[str] | None = None,
         workflow_ids: list[str] | None = None,
         custom_tool_ids: list[str] | None = None,
+        custom_tools: list[dict] | None = None,
         knowledge_base_ids: list[str] | None = None,
+        subagent_ids: list[str] | None = None,
         default_model: str = "",
+        voice_enabled: bool = False,
         max_retry: int = 3,
         max_tokens: int = 0,
         welcome_message: str = "",
         recommended_items: list[dict] | None = None,
+        recommended_groups: list[dict] | None = None,
+        avatar: str = "",
+        user_skills_enabled: bool = True,
+        can_spawn_agents: bool = False,
+        spawned_by_agent_id: str = "",
+        spawned_by_session_id: str = "",
     ) -> dict:
         """Create a new Agent in draft status.
 
         Args:
             name: Agent name.
             description: Optional description.
-            prompt_slots: Prompt slot content (role/task/constraints/context/output_format).
+            system_prompt: Full system prompt text (single free-form field).
             skill_ids: Optional list of bound Skill tool IDs.
             mcp_connection_ids: Optional list of bound MCP connection IDs.
             builtin_config: Optional list of enabled built-in tool names.
@@ -53,6 +103,7 @@ class AgentService:
             knowledge_base_ids: Optional list of bound knowledge base IDs.
             default_model: Model reference (model_xxx ULID or plain name).
             max_retry: Max LLM call retries on failure.
+            user_skills_enabled: 是否注入当前用户个人技能（transfer 导入用）.
 
         Returns:
             Created Agent MongoDB document.
@@ -73,16 +124,19 @@ class AgentService:
         agent = Agent(
             name=name,
             description=description,
-            prompt_slots=prompt_slots or {},
+            system_prompt=system_prompt,
             skill_ids=skill_ids or [],
             mcp_connection_ids=mcp_connection_ids or [],
             builtin_config=builtin_config or [],
             workflow_ids=workflow_ids or [],
-            custom_tools=[{"tool_id": tid, "user_args": {}} for tid in (custom_tool_ids or [])],
+            custom_tools=await _resolve_custom_tools(custom_tools, custom_tool_ids, encrypt=True),
             knowledge_base_ids=knowledge_base_ids or [],
+            subagent_ids=subagent_ids or [],
             default_model=default_model,
+            voice_enabled=voice_enabled,
             max_retry=max_retry,
             max_tokens=max_tokens,
+            user_skills_enabled=user_skills_enabled,
             status=AgentStatus.DRAFT,
         )
 
@@ -90,18 +144,26 @@ class AgentService:
             "_id": agent.id,
             "name": agent.name,
             "description": agent.description,
-            "prompt_slots": agent.prompt_slots,
+            "system_prompt": agent.system_prompt,
             "skill_ids": agent.skill_ids,
             "mcp_connection_ids": agent.mcp_connection_ids,
             "builtin_config": agent.builtin_config,
             "workflow_ids": agent.workflow_ids,
             "custom_tools": agent.custom_tools,
             "knowledge_base_ids": agent.knowledge_base_ids,
+            "subagent_ids": agent.subagent_ids,
             "default_model": agent.default_model,
+            "voice_enabled": agent.voice_enabled,
             "max_retry": agent.max_retry,
             "max_tokens": agent.max_tokens,
             "welcome_message": welcome_message,
             "recommended_items": recommended_items or [],
+            "recommended_groups": recommended_groups or [],
+            "avatar": avatar,
+            "user_skills_enabled": agent.user_skills_enabled,
+            "can_spawn_agents": can_spawn_agents,
+            "spawned_by_agent_id": spawned_by_agent_id,
+            "spawned_by_session_id": spawned_by_session_id,
             "status": agent.status.value,
             "created_at": agent.created_at,
             "updated_at": agent.updated_at,
@@ -180,19 +242,25 @@ class AgentService:
     async def update_agent(
         agent_id: str,
         name: str,
-        description: str = "",
-        prompt_slots: dict[str, str] | None = None,
+        description: str | None = None,
+        system_prompt: str | None = None,
         skill_ids: list[str] | None = None,
         mcp_connection_ids: list[str] | None = None,
         builtin_config: list[str] | None = None,
         workflow_ids: list[str] | None = None,
         custom_tool_ids: list[str] | None = None,
+        custom_tools: list[dict] | None = None,
         knowledge_base_ids: list[str] | None = None,
-        default_model: str = "",
-        max_retry: int = 3,
-        max_tokens: int = 0,
-        welcome_message: str = "",
+        subagent_ids: list[str] | None = None,
+        default_model: str | None = None,
+        voice_enabled: bool | None = None,
+        max_retry: int | None = None,
+        max_tokens: int | None = None,
+        welcome_message: str | None = None,
         recommended_items: list[dict] | None = None,
+        recommended_groups: list[dict] | None = None,
+        avatar: str | None = None,
+        can_spawn_agents: bool | None = None,
     ) -> dict | None:
         """Update an existing Agent's configuration.
 
@@ -202,7 +270,7 @@ class AgentService:
             agent_id: The Agent's ID.
             name: New name.
             description: New description.
-            prompt_slots: New prompt slot content.
+            system_prompt: New full system prompt text.
             skill_ids: New Skill tool IDs.
             mcp_connection_ids: New MCP connection IDs.
             builtin_config: New built-in tool whitelist.
@@ -222,13 +290,6 @@ class AgentService:
         if existing_doc is None:
             return None
 
-        # Published agents are immutable — must archive or duplicate to make changes
-        if existing_doc.get("status") == AgentStatus.PUBLISHED.value:
-            raise ConflictError(
-                code="AGENT_PUBLISHED_IMMUTABLE",
-                message=f"Agent '{existing_doc.get('name')}' 已发布，不可直接编辑。请先将其下架或复制为新 Agent。",
-            )
-
         # Check name uniqueness (exclude self)
         name_conflict = await col.find_one(
             {"name": name, "_id": {"$ne": agent_id}}
@@ -244,35 +305,109 @@ class AgentService:
 
         now_iso = utc_now().isoformat()
 
+        is_published = existing_doc.get("status") == AgentStatus.PUBLISHED.value
+
+        if not is_published:
+            # 版本化：每次 update 前自动快照当前状态（回滚锚点）+ version 递增。
+            from app.services.agent_snapshot_service import AgentSnapshotService
+
+            await AgentSnapshotService.take_snapshot(existing_doc, label="update")
+        current_version = int(existing_doc.get("version", 1) or 1)
+
+        # 部分更新语义：None = 保留现值，显式传入（含空列表/False）才替换。
+        # 全量替换语义已两次咬人（API 消费方部分字段 PUT 把 builtin_config/
+        # subagent_ids 洗空——工具白名单清空导致 agent 丢全部文件工具）。
+        # 前端全量提交行为不变（所有字段显式传入）。
         set_fields: dict = {
             "name": name,
-            "description": description,
-            "prompt_slots": prompt_slots or {},
-            "skill_ids": skill_ids or [],
-            "mcp_connection_ids": mcp_connection_ids or [],
-            "builtin_config": builtin_config or [],
-            "workflow_ids": workflow_ids or [],
-            "custom_tools": [{"tool_id": tid, "user_args": {}} for tid in (custom_tool_ids or [])],
-            "knowledge_base_ids": knowledge_base_ids or [],
-            "default_model": default_model,
-            "max_retry": max_retry,
-            "max_tokens": max_tokens,
-            "welcome_message": welcome_message,
-            "recommended_items": recommended_items or [],
             "updated_at": now_iso,
         }
+        if description is not None:
+            set_fields["description"] = description
+        if system_prompt is not None:
+            set_fields["system_prompt"] = system_prompt
+        if skill_ids is not None:
+            set_fields["skill_ids"] = skill_ids
+        if mcp_connection_ids is not None:
+            set_fields["mcp_connection_ids"] = mcp_connection_ids
+        if builtin_config is not None:
+            set_fields["builtin_config"] = builtin_config
+        if workflow_ids is not None:
+            set_fields["workflow_ids"] = workflow_ids
+        if knowledge_base_ids is not None:
+            set_fields["knowledge_base_ids"] = knowledge_base_ids
+        if subagent_ids is not None:
+            set_fields["subagent_ids"] = subagent_ids
+        if default_model is not None:
+            set_fields["default_model"] = default_model
+        if voice_enabled is not None:
+            set_fields["voice_enabled"] = voice_enabled
+        if max_retry is not None:
+            set_fields["max_retry"] = max_retry
+        if max_tokens is not None:
+            set_fields["max_tokens"] = max_tokens
+        if welcome_message is not None:
+            set_fields["welcome_message"] = welcome_message
+        if recommended_items is not None:
+            set_fields["recommended_items"] = recommended_items
+        if recommended_groups is not None:
+            set_fields["recommended_groups"] = recommended_groups
+        if avatar is not None:
+            set_fields["avatar"] = avatar
+        if can_spawn_agents is not None:
+            set_fields["can_spawn_agents"] = can_spawn_agents
+        if custom_tool_ids is not None or custom_tools is not None:
+            set_fields["custom_tools"] = await _resolve_custom_tools(
+                custom_tools or [], custom_tool_ids or [], encrypt=True,
+            )
 
-        await col.update_one(
-            {"_id": agent_id},
-            {"$set": set_fields},
-        )
+        if is_published:
+            # ── 草稿层：published 的编辑写入 draft 子文档，线上版与 version 不动 ──
+            # （运行时——子代理/工作流/触发器/ext API——读顶层即线上版，不受影响；
+            #   publish 时合并生效。对齐 Dify/n8n 草稿制。）
+            draft = {
+                k: v for k, v in existing_doc.items()
+                if k not in _DRAFT_EXCLUDE_KEYS
+            }
+            draft.update(set_fields)
+            await col.update_one(
+                {"_id": agent_id},
+                {"$set": {"draft": draft, "updated_at": now_iso}},
+            )
+        else:
+            set_fields["version"] = current_version + 1
+            await col.update_one(
+                {"_id": agent_id},
+                {"$set": set_fields},
+            )
 
         updated = await AgentService.get_agent(agent_id)
         logger.info(
             "agent_updated",
             agent_id=agent_id,
+            draft_layer=is_published,
         )
         return updated
+
+    @staticmethod
+    async def set_avatar(agent_id: str, avatar_url: str) -> dict | None:
+        """Set only the avatar field.
+
+        Bypasses the published-immutability guard of ``update_agent`` — the
+        avatar is a cosmetic field (display only), not agent config/behavior,
+        so changing it on a published agent is allowed. Used by the avatar
+        upload endpoint.
+        """
+        col = AgentService._collection()
+        if await col.find_one({"_id": agent_id}) is None:
+            return None
+        from app.models.base import utc_now
+
+        await col.update_one(
+            {"_id": agent_id},
+            {"$set": {"avatar": avatar_url, "updated_at": utc_now().isoformat()}},
+        )
+        return await AgentService.get_agent(agent_id)
 
     @staticmethod
     async def delete_agent(agent_id: str) -> bool:
@@ -340,6 +475,18 @@ class AgentService:
                     error=str(exc),
                 )
 
+            # Best-effort: 删除该 Agent 的头像文件（失败仅记日志，不阻断删除）
+            try:
+                import pathlib
+
+                from app.core.config import settings
+
+                avatar_file = pathlib.Path(settings.AVATARS_CONTAINER_DIR) / f"{agent_id}.png"
+                if avatar_file.exists():
+                    avatar_file.unlink()
+            except Exception as exc:
+                logger.warning("agent_avatar_cleanup_failed", agent_id=agent_id, error=str(exc))
+
             logger.info(
                 "agent_deleted",
                 agent_id=agent_id,
@@ -354,13 +501,14 @@ class AgentService:
 
     @staticmethod
     async def publish_agent(agent_id: str) -> dict | None:
-        """Publish an Agent (draft/archived → published).
+        """Publish an Agent (draft/archived → published, or merge draft overlay).
 
-        Args:
-            agent_id: The Agent's ID.
+        有草稿层时（published agent 编辑产生）：草稿合并到顶层成为新的线上版，
+        version +1，发布前线上版进快照（label="publish"，回滚锚点）。
+        无草稿层时：仅状态翻转（draft/archived 首次上架/重新上架）。
 
-        Returns:
-            Updated Agent document, or None if not found.
+        Raises:
+            ConflictError: 草稿中的 name 与其他 Agent 冲突（发布才真正占用名字）。
         """
         col = AgentService._collection()
 
@@ -372,15 +520,37 @@ class AgentService:
 
         now_iso = utc_now().isoformat()
 
-        await col.update_one(
-            {"_id": agent_id},
-            {
-                "$set": {
-                    "status": AgentStatus.PUBLISHED.value,
-                    "updated_at": now_iso,
-                },
-            },
-        )
+        set_update: dict = {
+            "status": AgentStatus.PUBLISHED.value,
+            "updated_at": now_iso,
+        }
+        update_op: dict = {"$set": set_update}
+
+        draft = existing_doc.get("draft")
+        if draft:
+            # 草稿里的名字此时才真正占用（草稿期校验过，发布时强校验兜底）
+            draft_name = draft.get("name")
+            if draft_name:
+                name_conflict = await col.find_one(
+                    {"name": draft_name, "_id": {"$ne": agent_id}}
+                )
+                if name_conflict is not None:
+                    raise ConflictError(
+                        code="AGENT_NAME_CONFLICT",
+                        message=f"Agent 名称 '{draft_name}' 已被占用，无法发布",
+                        details={"field": "name"},
+                    )
+            # 发布前线上版进快照（同 version 重复发布 DuplicateKey 被吞，幂等）
+            from app.services.agent_snapshot_service import AgentSnapshotService
+
+            await AgentSnapshotService.take_snapshot(existing_doc, label="publish")
+            set_update.update(
+                {k: v for k, v in draft.items() if k not in _DRAFT_EXCLUDE_KEYS}
+            )
+            set_update["version"] = int(existing_doc.get("version", 1) or 1) + 1
+            update_op["$unset"] = {"draft": ""}
+
+        await col.update_one({"_id": agent_id}, update_op)
 
         updated = await AgentService.get_agent(agent_id)
 
@@ -392,8 +562,40 @@ class AgentService:
         return updated
 
     @staticmethod
+    async def set_default_model(agent_id: str, model_id: str) -> dict | None:
+        """聊天中切换默认模型：只更新 default_model 单字段。
+
+        刻意绕过 update_agent 的 published-immutable 检查——模型是运行参数
+        而非内容承诺（提示词/工具），用户在会话中换模型是合法的运行时操作。
+        专用窄端点，避免 PUT 全量替换误伤其它字段。
+
+        Args:
+            agent_id: The Agent's ID.
+            model_id: models 表的 ULID（model_ 前缀）。
+
+        Returns:
+            Updated Agent document, or None if not found.
+        """
+        col = AgentService._collection()
+
+        existing_doc = await col.find_one({"_id": agent_id})
+        if existing_doc is None:
+            return None
+
+        from app.models.base import utc_now
+
+        await col.update_one(
+            {"_id": agent_id},
+            {"$set": {"default_model": model_id, "updated_at": utc_now().isoformat()}},
+        )
+        return await col.find_one({"_id": agent_id})
+
+    @staticmethod
     async def archive_agent(agent_id: str) -> dict | None:
         """Archive an Agent (published → archived).
+
+        归档 = 下架解锁编辑：若存在未发布的草稿层，草稿修改合并进顶层
+        （archived 状态顶层即可编辑层），未发布的工作不丢失。
 
         Args:
             agent_id: The Agent's ID.
@@ -411,15 +613,20 @@ class AgentService:
 
         now_iso = utc_now().isoformat()
 
-        await col.update_one(
-            {"_id": agent_id},
-            {
-                "$set": {
-                    "status": AgentStatus.ARCHIVED.value,
-                    "updated_at": now_iso,
-                },
-            },
-        )
+        set_update: dict = {
+            "status": AgentStatus.ARCHIVED.value,
+            "updated_at": now_iso,
+        }
+        update_op: dict = {"$set": set_update}
+
+        draft = existing_doc.get("draft")
+        if draft:
+            set_update.update(
+                {k: v for k, v in draft.items() if k not in _DRAFT_EXCLUDE_KEYS}
+            )
+            update_op["$unset"] = {"draft": ""}
+
+        await col.update_one({"_id": agent_id}, update_op)
 
         updated = await AgentService.get_agent(agent_id)
 
@@ -468,37 +675,28 @@ class AgentService:
                     message="无法生成唯一名称，请手动创建",
                 )
 
-        from app.models.compat import resolve_skill_ids
+        from app.models.compat import (
+            resolve_default_model,
+            resolve_max_retry,
+            resolve_skill_ids,
+        )
 
         return await AgentService.create_agent(
             name=new_name,
             description=source.get("description", ""),
-            prompt_slots=source.get("prompt_slots", {}),
+            system_prompt=source.get("system_prompt", ""),
             skill_ids=resolve_skill_ids(source),
             mcp_connection_ids=source.get("mcp_connection_ids", []),
             builtin_config=source.get("builtin_config", []),
             workflow_ids=source.get("workflow_ids", []),
+            custom_tools=source.get("custom_tools") or [],
             custom_tool_ids=[b.get("tool_id", "") for b in (source.get("custom_tools") or []) if b.get("tool_id")],
             knowledge_base_ids=source.get("knowledge_base_ids", []),
-            default_model=_resolve_default_model(source),
-            max_retry=_resolve_max_retry(source),
+            default_model=resolve_default_model(source),
+            voice_enabled=bool(source.get("voice_enabled", False)),
+            max_retry=resolve_max_retry(source),
             max_tokens=source.get("max_tokens", 0),
             welcome_message=source.get("welcome_message", ""),
             recommended_items=source.get("recommended_items", []),
+            recommended_groups=source.get("recommended_groups", []),
         )
-
-
-def _resolve_default_model(doc: dict) -> str:
-    """Extract default_model from a doc, with backward compat for nested llm_config."""
-    if doc.get("default_model"):
-        return doc["default_model"]
-    legacy = doc.get("llm_config") or {}
-    return legacy.get("default_model", "")
-
-
-def _resolve_max_retry(doc: dict) -> int:
-    """Extract max_retry from a doc, with backward compat for nested llm_config."""
-    if "max_retry" in doc:
-        return int(doc["max_retry"])
-    legacy = doc.get("llm_config") or {}
-    return int(legacy.get("max_retry", 3))

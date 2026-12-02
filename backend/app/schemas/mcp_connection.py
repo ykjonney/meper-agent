@@ -11,6 +11,7 @@ class McpConnectionBase(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=100, description="连接名称")
     description: str = Field(default="", max_length=500, description="连接描述")
+    category_id: str = Field(default="", description="所属分组 ID，空为未分组")
     url: str = Field(..., min_length=1, max_length=500, description="MCP 服务地址")
     protocol: str = Field(
         default="streamable-http",
@@ -46,6 +47,7 @@ class McpConnectionResponse(BaseModel):
     id: str
     name: str
     description: str
+    category_id: str = ""
     url: str
     protocol: str
     auth_type: AuthType

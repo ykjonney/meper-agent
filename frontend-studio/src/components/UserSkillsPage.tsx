@@ -1,0 +1,840 @@
+/**
+ * UserSkillsPage — 用户技能三合一页（studio 迁移版，§7/§8）。
+ *
+ * 数据源：/user-skills 统一市场（官方 tools + 个人 user_skills 双库合并）。
+ * 三个 Tab：
+ *  - 技能广场：卡片墙（积分/加载徽标、查看全文、安装/卸载、fork）
+ *  - 我的技能：own 卡片（启停/发布/删除/编辑）+ 管理员官方管理提示
+ *  - 我的记忆：条目增删改 + 用量
+ *
+ * 与 frontend 管理端功能对齐；组件为 studio 风格（lucide + tailwind，无 antd）。
+ */
+import { useState, useRef, useEffect } from 'react';
+import {
+  useQuery,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
+import {
+  Sparkles, Zap, Trash2, Eye, Plus,
+  ToggleLeft, ToggleRight, Send, FileText, Brain, RefreshCw, Search,
+} from 'lucide-react';
+import { getErrorMessage } from '../lib/api-client';
+import { usePermission } from '../hooks/use-permission';
+import { AvatarRender } from './AvatarRender';
+import { toast } from './ui/toast';
+import { confirmDialog } from './ui/confirm';
+import { SegmentedTabs } from './ui/tabs';
+import { toolsApi } from '../services/tools-api';
+import {
+  userSkillsApi,
+  type MarketplaceItem,
+  type UserSkillItem,
+  type MemoryState,
+} from '../services/user-skills-api';
+
+type Tab = 'marketplace' | 'mine' | 'memory';
+
+/** 从 SKILL.md frontmatter 提取 name；缺失时用文件名（去扩展名）。 */
+function extractSkillName(content: string, filename: string): string {
+  const m = content.match(/^---\s*\n[\s\S]*?\nname:\s*([^\s]+)/);
+  return (m?.[1] ?? filename.replace(/\.md$|\.markdown$/i, '')).slice(0, 64);
+}
+
+interface Props {
+  theme?: 'dark' | 'light';
+  /** 打开官方技能详情（复用 SkillDetailPage） */
+  onOpenOfficial?: (id: string, name: string) => void;
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  private: '私有', submitted: '审核中', published: '已发布', hidden: '已隐藏',
+};
+
+export function UserSkillsPage({ theme = 'dark', onOpenOfficial }: Props) {
+  const [tab, setTab] = useState<Tab>('marketplace');
+  const isAdmin = useIsAdmin();
+
+  const tabs: { id: Tab; label: string; icon: typeof Sparkles }[] = [
+    { id: 'marketplace', label: '技能广场', icon: Sparkles },
+    { id: 'mine', label: '我的技能', icon: FileText },
+    { id: 'memory', label: '我的记忆', icon: Brain },
+  ];
+
+  return (
+    <div className="h-full min-h-0 flex flex-col gap-4">
+      <div className="shrink-0">
+        <SegmentedTabs tabs={tabs} value={tab} onChange={(id: Tab) => setTab(id)} theme={theme} />
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto scrollbar-custom pt-1 pb-2 pr-1.5">
+        {tab === 'marketplace' && <MarketplaceTab theme={theme} isAdmin={isAdmin} />}
+        {tab === 'mine' && <MySkillsTab theme={theme} isAdmin={isAdmin} onOpenOfficial={onOpenOfficial} />}
+        {tab === 'memory' && <MemoryTab theme={theme} />}
+      </div>
+    </div>
+  );
+}
+
+function useIsAdmin(): boolean {
+  // 判权限不判角色：官方技能的提交/收录/审核入口由 skill:write 门控
+  // （与后端 user_skills.py 官方提交同键），自定义角色授予后同样可见。
+  return usePermission('skill:write');
+}
+
+
+/* ══════════════ 技能广场 ══════════════ */
+
+function MarketplaceTab({ theme, isAdmin }: {
+  theme: 'dark' | 'light';
+  isAdmin: boolean;
+}) {
+  const qc = useQueryClient();
+  const [q, setQ] = useState('');
+  const [preview, setPreview] = useState<MarketplaceItem | null>(null);
+
+  const { data: items = [], isLoading } = useQuery({
+    queryKey: ['usk-marketplace', q],
+    queryFn: () => userSkillsApi.marketplace(q),
+  });
+
+  // admin：待审核技能合并进卡片墙排最前（同卡展示，琥珀色区分）
+  const { data: pending = [] } = useQuery({
+    queryKey: ['usk-review'],
+    queryFn: () => userSkillsApi.reviewList('submitted'),
+    enabled: isAdmin,
+  });
+  const all: MarketplaceItem[] = [
+    ...pending.map((s) => ({ ...s, kind: 'user' as const, author_name: '用户', installed: false, is_own: false, my_vote: 0, score: 0 })),
+    ...items,
+  ];
+
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['usk-marketplace'] });
+    void qc.invalidateQueries({ queryKey: ['usk-list'] });
+  };
+
+  const installM = useMutation({
+    mutationFn: (v: { id: string; alias?: string }) => userSkillsApi.install(v.id, v.alias ?? ''),
+    onSuccess: (r) => { invalidate(); void r; },
+    onError: (e) => toast.error(getErrorMessage(e, '安装失败')),
+  });
+  const uninstallM = useMutation({
+    mutationFn: (id: string) => userSkillsApi.uninstall(id),
+    onSuccess: invalidate,
+    onError: (e) => toast.error(getErrorMessage(e, '卸载失败')),
+  });
+  const forkM = useMutation({
+    mutationFn: (id: string) => userSkillsApi.fork(id),
+    onSuccess: () => invalidate(),
+    onError: (e) => toast.error(getErrorMessage(e, 'fork 失败')),
+  });
+
+  if (isLoading) return <div className="py-12 text-center text-sm opacity-60">加载中…</div>;
+
+  return (
+    <div className="h-full min-h-0 flex flex-col gap-4">
+      <div className="shrink-0 flex items-center gap-3">
+        <div className="relative w-[320px]">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-ink-faint" />
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="搜索技能名称/描述…"
+            className="w-full pl-9 pr-3 h-8 text-xs bg-panel border border-line rounded-[10px] text-ink placeholder:text-ink-faint focus:outline-none focus:border-brand transition font-medium"
+          />
+        </div>
+      </div>
+
+      {items.length === 0 && (
+        <div className="py-12 text-center text-sm opacity-60">暂无技能</div>
+      )}
+
+      <div className="flex-1 min-h-0 overflow-y-auto scrollbar-custom pt-1 pb-2 pr-1.5">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {all.map((it) => (
+            <MarketCard
+              key={it.id}
+              item={it}
+              theme={theme}
+              isAdmin={isAdmin}
+              onPreview={() => setPreview(it)}
+              onInstall={() => installM.mutate({ id: it.id })}
+              onUninstall={() => uninstallM.mutate(it.id)}
+              onFork={() => forkM.mutate(it.id)}
+            />
+          ))}
+        </div>
+      </div>
+
+      {preview && <PreviewModal item={preview} theme={theme} onClose={() => setPreview(null)} />}
+    </div>
+  );
+}
+
+function MarketCard({ item, theme, isAdmin, onPreview, onInstall, onUninstall, onFork }: {
+  item: MarketplaceItem;
+  theme: 'dark' | 'light';
+  isAdmin: boolean;
+  onPreview: () => void;
+  onInstall: () => void;
+  onUninstall: () => void;
+  onFork: () => void;
+}) {
+  const card = 'bg-panel border-line';
+  const textMuted = 'text-ink-dim';
+  const chip = 'bg-raise';
+
+  const qc = useQueryClient();
+  const [rejecting, setRejecting] = useState(false);
+  const [reason, setReason] = useState('');
+  const isPending = item.status === 'submitted';
+  const isOfficial = item.kind === 'official';
+  const reviewM = useMutation({
+    mutationFn: (v: { action: 'approve' | 'reject'; reason?: string }) =>
+      userSkillsApi.review(item.id, v.action, v.reason ?? ''),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['usk-review'] });
+      void qc.invalidateQueries({ queryKey: ['usk-marketplace'] });
+    },
+    onError: (e) => toast.error(getErrorMessage(e, '审核失败')),
+  });
+
+  return (
+    <div
+      className={`bg-panel border rounded-xl p-4 flex flex-col transition hover:shadow-[var(--shadow-card)] hover:border-line-strong ${
+        isPending ? 'border-sig-wait bg-sig-wait-soft/30' : 'border-line'
+      }`}
+    >
+      {/* 头部：技能徽章 + 名称 + 作者行 + 来源徽章（设计稿 pane-skills） */}
+      <div className="flex items-start gap-[11px]">
+        <div className={`w-[38px] h-[38px] rounded-[10px] overflow-hidden flex items-center justify-center shrink-0 ${isOfficial ? 'bg-brand-soft' : 'bg-raise'}`}>
+          <AvatarRender value={item.avatar ?? ''} className="w-full h-full p-1" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-semibold text-ink truncate" title={item.name}>{item.name}</div>
+          <div className="text-[10.5px] text-ink-dim mt-0.5 truncate">by {item.author_name}</div>
+        </div>
+        {isPending ? (
+          <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-md bg-sig-wait-soft text-sig-wait tracking-[.03em]">◌ 审核中</span>
+        ) : isOfficial ? (
+          <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-md bg-brand-soft text-brand tracking-[.03em]">✦ 官方收录</span>
+        ) : (
+          <span className="shrink-0 inline-flex text-[10px] font-bold px-2 py-0.5 rounded-md bg-raise text-ink-dim tracking-[.03em]">用户创作</span>
+        )}
+      </div>
+
+      {/* 描述 */}
+      <p className="text-[11.5px] text-ink-dim leading-relaxed line-clamp-2 mt-2.5 min-h-[2rem]">
+        {item.description || '（无描述）'}
+      </p>
+
+      {/* 我的/已安装 chips + 调用统计（mono） */}
+      <div className="flex items-center gap-1.5 mt-2 text-[11px] text-ink-dim">
+        {item.is_own && <span className="px-1.5 py-0.5 rounded bg-raise text-[10px] text-ink-dim">我的</span>}
+        {item.installed && <span className="px-1.5 py-0.5 rounded bg-brand-soft text-[10px] text-brand">已安装</span>}
+        <span className="ml-auto font-mono text-[10px] text-ink-faint shrink-0" title="对话中真实 load 次数">
+          {item.stats?.load_count ?? 0} 次调用
+        </span>
+      </div>
+
+      {/* 内联驳回理由输入（待审卡，admin） */}
+      {isPending && isAdmin && rejecting && (
+        <div className="flex items-center gap-1.5 mt-2">
+          <input
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="驳回理由（会反馈给提交者）"
+            autoFocus
+            className="flex-1 min-w-0 px-2 py-1 rounded-lg text-xs border border-line bg-page text-ink placeholder:text-ink-faint outline-none focus:border-brand"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && reason.trim()) {
+                reviewM.mutate({ action: 'reject', reason: reason.trim() });
+                setRejecting(false);
+              }
+              if (e.key === 'Escape') setRejecting(false);
+            }}
+          />
+          <button
+            onClick={() => {
+              if (reason.trim()) reviewM.mutate({ action: 'reject', reason: reason.trim() });
+              setRejecting(false);
+            }}
+            className="text-xs border-0 bg-transparent text-sig-fail cursor-pointer shrink-0"
+          >
+            确认驳回
+          </button>
+          <button onClick={() => setRejecting(false)} className="text-xs border-0 bg-transparent cursor-pointer opacity-70 shrink-0">
+            取消
+          </button>
+        </div>
+      )}
+
+      {/* foot：查看全文 + 审核 / 安装 / Fork 操作 */}
+      <div className="flex items-center justify-between border-t border-line mt-3 pt-2.5">
+        <button
+          onClick={onPreview}
+          className="text-[11px] border-0 bg-transparent text-ink-dim hover:text-ink cursor-pointer"
+        >
+          查看全文
+        </button>
+        <div className="flex items-center gap-2.5 text-[11px]">
+          {isPending && isAdmin && !rejecting && (
+            <>
+              <button
+                onClick={() => reviewM.mutate({ action: 'approve' })}
+                disabled={reviewM.isPending}
+                className="border-0 bg-transparent text-sig-ok cursor-pointer disabled:opacity-40"
+              >
+                通过
+              </button>
+              <button
+                onClick={() => setRejecting(true)}
+                disabled={reviewM.isPending}
+                className="border-0 bg-transparent text-sig-fail cursor-pointer disabled:opacity-40"
+              >
+                驳回
+              </button>
+            </>
+          )}
+          {item.kind === 'user' && !item.is_own && !isAdmin && (
+            item.installed ? (
+              <button onClick={onUninstall} className="border-0 bg-transparent text-sig-fail cursor-pointer">卸载</button>
+            ) : (
+              <button onClick={onInstall} className="border-0 bg-transparent text-brand hover:text-brand-hover cursor-pointer">安装</button>
+            )
+          )}
+          {((item.kind === 'user' && !item.is_own) || (item.kind === 'official' && !isAdmin)) && (
+            <button
+              onClick={onFork}
+              className="border-0 bg-transparent text-ink-dim hover:text-ink cursor-pointer"
+              title={isAdmin ? '收录为官方技能' : '复制为己用'}
+            >
+              {isAdmin ? '收录' : 'Fork'}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PreviewModal({ item, theme, onClose }: {
+  item: MarketplaceItem;
+  theme: 'dark' | 'light';
+  onClose: () => void;
+}) {
+  const { data: detail } = useQuery({
+    queryKey: ['usk-preview', item.id],
+    queryFn: () => userSkillsApi.get(item.id),
+  });
+  const box = 'bg-panel border-line text-ink';
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-8">
+      <div className="absolute inset-0 bg-ink/25" />
+      <div
+        className={`relative w-full max-w-2xl max-h-[80vh] rounded-xl border flex flex-col ${box}`}
+      >
+        <div className="flex items-center justify-between px-4 py-3 border-b border-inherit">
+          <span className="text-sm font-semibold truncate max-w-md" title={item.name}>{item.name}</span>
+          <button onClick={onClose} className="border-0 bg-transparent cursor-pointer text-sm opacity-70">✕</button>
+        </div>
+        <pre className="flex-1 overflow-auto p-4 text-xs leading-relaxed whitespace-pre-wrap font-mono">
+          {detail?.content ?? '加载中…'}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
+
+/* ══════════════ 我的技能 ══════════════ */
+
+function MySkillsTab({ theme, isAdmin, onOpenOfficial }: {
+  theme: 'dark' | 'light';
+  isAdmin: boolean;
+  onOpenOfficial?: (id: string, name: string) => void;
+}) {
+  const qc = useQueryClient();
+  const [editTarget, setEditTarget] = useState<UserSkillItem | null>(null);
+  // admin：上传创建官方技能（对齐旧 SkillsStore 的「上传 Markdown Skill」）
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (el) {
+      el.setAttribute('webkitdirectory', '');
+      el.setAttribute('directory', '');
+    }
+  }, []);
+  const uploadM = useMutation({
+    mutationFn: (files: File[]) => toolsApi.upload(files),
+    onSuccess: (res) => {
+      toast.success(`已创建 ${res.created.length} 个官方技能${res.errors.length ? `（${res.errors.length} 项跳过/失败）` : ''}`);
+      void qc.invalidateQueries({ queryKey: ['usk-official-list'] });
+      void qc.invalidateQueries({ queryKey: ['usk-marketplace'] });
+    },
+    onError: (e) => toast.error(getErrorMessage(e, '上传失败')),
+  });
+  const handleUpload = (e: { currentTarget: HTMLInputElement; }) => {
+    const files = Array.from(e.currentTarget.files ?? []) as File[];
+    if (files.length) uploadM.mutate(files);
+    e.currentTarget.value = '';
+  };
+
+  /** 普通用户：上传 md 创建个人技能（frontmatter name 优先，fallback 文件名；
+   *  文件夹模式取 SKILL.md，无则第一个 md）。 */
+  const userUploadM = useMutation({
+    mutationFn: async (files: File[]) => {
+      const mds = files.filter((f) => /\.md$|\.markdown$/i.test(f.name));
+      if (!mds.length) throw new Error('未找到 .md 文件');
+      const pick = mds.find((f) => f.name === 'SKILL.md') ?? mds[0];
+      // 多 md 各建一个；文件夹模式（webkitRelativePath 同目录）只建 SKILL.md
+      const list = mds.some((f) => f.name === 'SKILL.md' && (f as File & { webkitRelativePath?: string }).webkitRelativePath)
+        ? mds.filter((f) => f.name === 'SKILL.md')
+        : mds;
+      for (const f of list) {
+        const content = await f.text();
+        const name = extractSkillName(content, f.name);
+        await userSkillsApi.create(name, content);
+      }
+      return list.length;
+    },
+    onSuccess: (n) => {
+      toast.success(`已创建 ${n} 个个人技能`);
+      invalidate();
+    },
+    onError: (e) => toast.error(getErrorMessage(e, '创建失败')),
+  });
+  const handleUserUpload = (e: { currentTarget: HTMLInputElement }) => {
+    const files = Array.from(e.currentTarget.files ?? []) as File[];
+    if (files.length) userUploadM.mutate(files);
+    e.currentTarget.value = '';
+  };
+
+  const { data: mine = [] } = useQuery({
+    queryKey: ['usk-list'],
+    queryFn: () => userSkillsApi.list(),
+  });
+  const officials = useQuery({
+    queryKey: ['usk-official-list'],
+    queryFn: () => userSkillsApi.marketplace(''),
+  });
+
+  const invalidate = () => void qc.invalidateQueries({ queryKey: ['usk-list'] });
+
+  const toggleM = useMutation({
+    mutationFn: (s: UserSkillItem) => userSkillsApi.update(s.id, { binding_enabled: !s.binding_enabled }),
+    onSuccess: invalidate,
+    onError: (e) => toast.error(getErrorMessage(e, '操作失败')),
+  });
+  const submitM = useMutation({
+    mutationFn: (id: string) => userSkillsApi.submit(id),
+    onSuccess: () => { invalidate(); void qc.invalidateQueries({ queryKey: ['usk-marketplace'] }); },
+    onError: (e) => toast.error(getErrorMessage(e, '提交失败')),
+  });
+  const deleteM = useMutation({
+    mutationFn: (id: string) => userSkillsApi.remove(id),
+    onSuccess: invalidate,
+    onError: (e) => toast.error(getErrorMessage(e, '删除失败')),
+  });
+  // admin：删除官方技能（tools 表，官方墙 id 即 tool id；被 Agent 引用时后端 409 并带回名单）
+  const deleteOfficialM = useMutation({
+    mutationFn: (v: { id: string; name: string }) => toolsApi.remove(v.id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['usk-official-list'] });
+      void qc.invalidateQueries({ queryKey: ['usk-marketplace'] });
+    },
+    onError: (e) => toast.error(getErrorMessage(e, '删除失败')),
+  });
+  const handleDeleteOfficial = async (m: { id: string; name: string }) => {
+    const ok = await confirmDialog({
+      title: `删除官方技能「${m.name}」？`,
+      description: '该技能的文件将被清除。若被 Agent 引用将拒绝删除。',
+      okText: '删除',
+      danger: true,
+    });
+    if (ok) deleteOfficialM.mutate(m);
+  };
+  const uninstallMineM = useMutation({
+    mutationFn: (id: string) => userSkillsApi.uninstall(id),
+    onSuccess: invalidate,
+    onError: (e) => toast.error(getErrorMessage(e, '卸载失败')),
+  });
+  const avatarM = useMutation({
+    mutationFn: (v: { id: string; file: File }) => userSkillsApi.uploadAvatar(v.id, v.file),
+    onSuccess: invalidate,
+    onError: (e) => toast.error(getErrorMessage(e, '头像上传失败')),
+  });
+  const handleAvatarUpload = (s: UserSkillItem, e: { currentTarget: HTMLInputElement }) => {
+    const f = e.currentTarget.files?.[0];
+    if (f) avatarM.mutate({ id: s.id, file: f });
+    e.currentTarget.value = '';
+  };
+
+  const card = 'bg-panel border-line';
+  const textMuted = 'text-ink-dim';
+  const chip = 'bg-raise';
+
+
+  return (
+    <div className="space-y-6">
+      {/* 管理员提示：无个人技能，create 产出官方 */}
+      {isAdmin && (
+        <div className={`rounded-xl border p-3 text-xs ${card} ${textMuted}`}>
+          管理员没有个人技能——会话内或手动创建的技能直接进入<b>官方池</b>（可在广场编辑/绑定 Agent）。
+        </div>
+      )}
+
+      <section className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold">{isAdmin ? '官方技能' : '我的技能'}</h3>
+          <div className="flex items-center gap-2">
+            {/* 两种创建入口（admin=官方技能走 /tools/upload；用户=个人技能前端解析后走 /user-skills） */}
+            <label
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-brand hover:bg-brand-hover text-white transition cursor-pointer"
+              title={isAdmin ? '上传一个或多个 .md 文件，创建官方技能' : '上传 .md 文件，创建个人技能'}
+            >
+              <Plus size={13} /> 上传 Markdown Skill
+              <input
+                type="file"
+                accept=".md,.markdown"
+                multiple
+                className="hidden"
+                onChange={isAdmin ? handleUpload : handleUserUpload}
+              />
+            </label>
+            <label
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-brand hover:bg-brand-hover text-white transition cursor-pointer"
+              title="上传整个技能目录（个人技能取其中的 SKILL.md）"
+            >
+              <Plus size={13} /> 上传 Skill 文件夹
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={isAdmin ? handleUpload : handleUserUpload}
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* 管理员：官方墙（从广场数据过滤） */}
+        {isAdmin ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {(officials.data ?? []).filter((m) => m.kind === 'official').map((m) => (
+              <div key={m.id} className={`rounded-xl border p-4 flex flex-col gap-2 ${card}`}>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-12 h-12 rounded-xl overflow-hidden flex items-center justify-center shrink-0 border bg-page border-line">
+                <AvatarRender value={m.avatar ?? ''} className="w-full h-full p-1.5" />
+              </div>
+                  <div className="flex items-center justify-between gap-2 min-w-0 flex-1">
+                    <span className="text-sm font-bold truncate">{m.name}</span>
+                    <span className={`text-[11px] px-1.5 py-0.5 rounded ${chip} ${textMuted} shrink-0`}>官方</span>
+                  </div>
+                </div>
+                <p className={`text-xs line-clamp-2 ${textMuted}`}>{m.description}</p>
+                <div className="flex items-center justify-between pt-2 border-t border-inherit">
+                  <button
+                    onClick={() => onOpenOfficial?.(m.id, m.name)}
+                    className="flex items-center gap-1 text-xs border-0 bg-transparent text-brand hover:text-brand-hover cursor-pointer"
+                  >
+                    编辑（官方详情）
+                  </button>
+                  <button
+                    onClick={() => handleDeleteOfficial({ id: m.id, name: m.name })}
+                    className="flex items-center gap-0.5 text-xs border-0 bg-transparent text-sig-fail cursor-pointer"
+                    title="删除该官方技能（若被 Agent 引用将拒绝删除）"
+                  >
+                    <Trash2 size={12} /> 删除
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {mine.map((s) => (
+              <div key={s.id} className={`rounded-xl border p-4 flex flex-col gap-2 ${card}`}>
+                <div className="flex items-center gap-3 min-w-0">
+                  {s.source === 'own' ? (
+                    <label
+                      className="relative w-12 h-12 rounded-xl overflow-hidden flex items-center justify-center shrink-0 border cursor-pointer group bg-page border-line"
+                      title="点击更换头像（PNG/JPEG/WEBP ≤2MB）"
+                    >
+                      <AvatarRender value={s.avatar ?? ''} className="w-full h-full p-1.5" />
+                      <span className="absolute inset-0 hidden group-hover:flex items-center justify-center bg-ink/25 text-[11px] text-white">
+                        换头像
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        onChange={(ev) => handleAvatarUpload(s, ev)}
+                      />
+                    </label>
+                  ) : (
+                    <div className="w-12 h-12 rounded-xl overflow-hidden flex items-center justify-center shrink-0 border bg-page border-line">
+                      <AvatarRender value={s.avatar ?? ''} className="w-full h-full p-1.5" />
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2 min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-sm font-bold truncate">{s.alias || s.name}</span>
+                      {s.derived_from_name && (
+                        <span className={`text-[11px] px-1.5 py-0.5 rounded ${chip} ${textMuted} shrink-0`} title={`fork 自 ${s.derived_from_name}`}>
+                          fork
+                        </span>
+                      )}
+                    </div>
+                    {s.source === 'installed' ? (
+                      <span className={`text-[11px] px-1.5 py-0.5 rounded ${chip} text-sig-ok shrink-0`}>已安装</span>
+                    ) : (
+                      <span className={`text-[11px] px-1.5 py-0.5 rounded ${chip} ${textMuted} shrink-0`}>
+                        {STATUS_LABEL[s.status] ?? s.status}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <p className={`text-xs line-clamp-2 min-h-[2rem] ${textMuted}`}>{s.description || '（无描述）'}</p>
+              <div className="flex items-center justify-between pt-2 border-t border-inherit">
+                  <button
+                    onClick={() => toggleM.mutate(s)}
+                    className={`flex items-center gap-1 text-xs border-0 bg-transparent cursor-pointer ${s.binding_enabled ? 'text-emerald-400' : textMuted}`}
+                    title="控制该技能是否注入对话"
+                  >
+                    {s.binding_enabled ? <ToggleRight size={14} /> : <ToggleLeft size={14} />}
+                    {s.binding_enabled ? '已启用' : '已停用'}
+                  </button>
+                  <div className="flex items-center gap-2 text-xs">
+                    {s.source === 'installed' ? (
+                      <button
+                        onClick={() => uninstallMineM.mutate(s.id)}
+                        className="flex items-center gap-0.5 border-0 bg-transparent text-sig-fail cursor-pointer"
+                        title="卸载（不影响原作者的技能）"
+                      >
+                        卸载
+                      </button>
+                    ) : (
+                      <>
+                        <button onClick={() => setEditTarget(s)} className="border-0 bg-transparent text-brand hover:text-brand-hover cursor-pointer">编辑</button>
+                        {s.status === 'private' && (
+                          <button onClick={() => submitM.mutate(s.id)} className="flex items-center gap-0.5 border-0 bg-transparent cursor-pointer opacity-80">
+                            <Send size={11} /> 发布
+                          </button>
+                        )}
+                        <button onClick={() => deleteM.mutate(s.id)} className="flex items-center gap-0.5 border-0 bg-transparent text-sig-fail cursor-pointer">
+                          <Trash2 size={12} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+            {mine.length === 0 && <div className={`col-span-full py-8 text-center text-sm ${textMuted}`}>还没有技能——可上传创建、对话中让 Agent 保存、或去技能广场安装</div>}
+          </div>
+        )}
+      </section>
+
+      {editTarget && (
+        <SkillEditModal
+          theme={theme}
+          target={editTarget}
+          onClose={() => setEditTarget(null)}
+          onSaved={() => { setEditTarget(null); invalidate(); }}
+        />
+      )}
+    </div>
+  );
+}
+
+function SkillEditModal({ theme, target, onClose, onSaved }: {
+  theme: 'dark' | 'light';
+  target: UserSkillItem;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const isEdit = true;
+  const { data: detail } = useQuery({
+    queryKey: ['usk-detail', target?.id],
+    queryFn: () => userSkillsApi.get(target!.id),
+    enabled: isEdit,
+  });
+  const [name, setName] = useState('');
+  const [content, setContent] = useState('');
+
+  // 已加载详情后初始化（一次性）
+  const [initialized, setInitialized] = useState(false);
+  if (isEdit && detail && !initialized) {
+    setName(detail.name);
+    setContent(detail.content);
+    setInitialized(true);
+  }
+
+  const saveM = useMutation({
+    mutationFn: async () => {
+      if (isEdit) await userSkillsApi.update(target!.id, { content });
+      else await userSkillsApi.create(name, content);
+    },
+    onSuccess: onSaved,
+    onError: (e) => toast.error(getErrorMessage(e, '保存失败')),
+  });
+
+  const box = 'bg-panel border-line text-ink';
+  const inputCls = 'w-full px-3 py-1.5 rounded-lg text-sm border outline-none bg-page border-line text-ink';
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-8">
+      <div className="absolute inset-0 bg-ink/25" />
+      <div className={`relative w-full max-w-2xl max-h-[85vh] rounded-xl border flex flex-col ${box}`}>
+        <div className="flex items-center justify-between px-4 py-3 border-b border-inherit">
+          <span className="text-sm font-semibold truncate max-w-md" title={target.name}>{`编辑：${target.name}`}</span>
+          <button onClick={onClose} className="border-0 bg-transparent cursor-pointer text-sm opacity-70">✕</button>
+        </div>
+        <div className="flex-1 overflow-auto p-4 space-y-3">
+          {!isEdit && (
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="技能名（字母/数字/-/_，≤64 字符）"
+              className={inputCls}
+            />
+          )}
+          <textarea
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            placeholder={'---\nname: my-skill\ndescription: Use when …（触发条件 + 一句话行为）\n---\n# 指令正文…'}
+            rows={16}
+            className={`${inputCls} font-mono text-xs leading-relaxed resize-none`}
+          />
+        </div>
+        <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-inherit">
+          <button onClick={onClose} className="px-3 py-1.5 rounded-lg text-sm border-0 bg-transparent cursor-pointer opacity-80">取消</button>
+          <button
+            onClick={() => saveM.mutate()}
+            disabled={saveM.isPending || (!isEdit && !name.trim()) || !content.trim()}
+            className="px-4 py-1.5 rounded-lg text-sm border-0 bg-brand text-white cursor-pointer disabled:opacity-40"
+          >
+            {saveM.isPending ? '保存中…' : '保存'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+/* ══════════════ 我的记忆 ══════════════ */
+
+function MemoryTab({ theme }: { theme: 'dark' | 'light' }) {
+  const qc = useQueryClient();
+  const { data: memory } = useQuery<MemoryState>({
+    queryKey: ['usk-memory'],
+    queryFn: () => userSkillsApi.getMemory(),
+  });
+  const [draft, setDraft] = useState('');
+  const [editing, setEditing] = useState<{ index: number; text: string } | null>(null);
+
+  const invalidate = () => void qc.invalidateQueries({ queryKey: ['usk-memory'] });
+
+  const saveM = useMutation({
+    mutationFn: (entries: string[]) => userSkillsApi.setMemory(entries),
+    onSuccess: invalidate,
+    onError: (e) => toast.error(getErrorMessage(e, '保存失败')),
+  });
+
+  const entries = memory?.entries ?? [];
+  const box = 'bg-panel border-line';
+  const textMuted = 'text-ink-dim';
+  const inputCls = 'flex-1 px-3 py-1.5 rounded-lg text-sm border outline-none bg-page border-line text-ink';
+
+  return (
+    <div className="space-y-4 max-w-2xl">
+      <div className={`flex items-center justify-between rounded-xl border px-4 py-3 ${box}`}>
+        <span className={`text-xs ${textMuted}`}>{memory?.usage ?? '加载中…'}</span>
+        <button
+          onClick={async () => {
+                const ok = await confirmDialog({ title: '清空全部记忆？', description: '所有持久偏好记录将被删除，对话中的 Agent 将不再记得这些偏好。', okText: '清空', danger: true });
+                if (ok) saveM.mutate([]);
+              }}
+          className="flex items-center gap-1 text-xs border-0 bg-transparent text-sig-fail cursor-pointer"
+        >
+          <RefreshCw size={12} /> 清空
+        </button>
+      </div>
+
+      <div className="space-y-2">
+        {entries.map((e, i) => (
+          <div key={i} className={`flex items-center gap-2 rounded-xl border px-3 py-2 ${box}`}>
+            {editing?.index === i ? (
+              <>
+                <input
+                  value={editing.text}
+                  onChange={(ev) => setEditing({ index: i, text: ev.target.value })}
+                  className={inputCls}
+                  autoFocus
+                />
+                <button
+                  onClick={() => {
+                    const next = [...entries];
+                    next[i] = editing.text.trim();
+                    saveM.mutate(next);
+                    setEditing(null);
+                  }}
+                  className="text-xs border-0 bg-transparent text-brand hover:text-brand-hover cursor-pointer shrink-0"
+                >
+                  保存
+                </button>
+                <button onClick={() => setEditing(null)} className="text-xs border-0 bg-transparent cursor-pointer opacity-70 shrink-0">取消</button>
+              </>
+            ) : (
+              <>
+                <span className="flex-1 text-sm">{e}</span>
+                <button onClick={() => setEditing({ index: i, text: e })} className="text-xs border-0 bg-transparent text-brand hover:text-brand-hover cursor-pointer shrink-0">编辑</button>
+                <button
+                  onClick={() => saveM.mutate(entries.filter((_, j) => j !== i))}
+                  className="text-xs border-0 bg-transparent text-sig-fail cursor-pointer shrink-0"
+                >
+                  删除
+                </button>
+              </>
+            )}
+          </div>
+        ))}
+        {entries.length === 0 && (
+          <div className={`py-10 text-center text-sm ${textMuted}`}>
+            还没有记忆——对话中的持久偏好（如"偏好中文"）会由 Agent 自动保存
+          </div>
+        )}
+      </div>
+
+      <div className="flex items-center gap-2">
+        <input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="手动添加一条记忆（如：周报要极简）"
+          className={inputCls}
+          onKeyDown={(ev) => {
+            if (ev.key === 'Enter' && draft.trim()) {
+              saveM.mutate([...entries, draft.trim()]);
+              setDraft('');
+            }
+          }}
+        />
+        <button
+          onClick={() => {
+            if (!draft.trim()) return;
+            saveM.mutate([...entries, draft.trim()]);
+            setDraft('');
+          }}
+          className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm border-0 bg-brand text-white cursor-pointer"
+        >
+          <Plus size={13} /> 添加
+        </button>
+      </div>
+    </div>
+  );
+}
+

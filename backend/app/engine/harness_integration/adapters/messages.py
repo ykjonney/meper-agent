@@ -23,11 +23,8 @@ from .app_event import (
     ToolCallEvent,
     ToolResultEvent,
 )
-from .stream_events import (
-    _extract_text_content,
-    _extract_thinking_content,
-    _iter_tool_calls,
-)
+from .content import extract_answer_text, extract_thinking_text
+from .stream_events import _iter_tool_calls
 
 if TYPE_CHECKING:
     from langchain_core.messages import BaseMessage
@@ -99,14 +96,14 @@ def _emit_ai_message(
     """Emit thinking / final-answer / tool-call events for an AIMessage."""
     # 1. Thinking (full, only when enabled).
     if enable_thinking:
-        reasoning = _extract_thinking_content(msg)
+        reasoning = extract_thinking_text(msg)
         if reasoning:
             events.append(ThinkingEvent(content=reasoning))
 
     # 2. Text — emitted whenever there is text content, *including*
     #    the "intermediate text persisted" case (content + tool_calls), so the
     #    output matches stream_events_to_app_events exactly.
-    text = _extract_text_content(msg)
+    text = extract_answer_text(getattr(msg, "content", None))
     if text:
         events.append(TextEvent(content=text))
 
@@ -127,11 +124,29 @@ def _emit_tool_message(msg: BaseMessage, events: list[AppEvent]) -> None:
 
     ``tool_name`` falls back to an empty string when the ToolMessage carries
     no ``name`` (older LangChain versions); the result content is always
-    stringified.
+    stringified. ``tool_call_id`` is carried over so recall_tool_result can
+    retrieve the original content after compression. ``status`` 透传
+    ToolMessage 的成功/失败标记，与流式适配器 (stream_events.on_tool_end)
+    对齐，历史重建时前端才能结构化区分工具成败。
+
+    多模态 list content（view_image 的图片块）：extract_answer_text 只收
+    text 块（image 块无 text 字段自然丢弃），为空时给占位——绝不能 fallback
+    ``str(content)`` 把 base64 全量带给前端。
     """
     tool_name = getattr(msg, "name", "") or ""
-    content = _extract_text_content(msg) or str(getattr(msg, "content", "") or "")
-    events.append(ToolResultEvent(tool_name=tool_name, content=content))
+    raw = getattr(msg, "content", None)
+    content = extract_answer_text(raw)
+    if not content:
+        content = "[图片已载入]" if isinstance(raw, list) else str(raw or "")
+    status = "error" if getattr(msg, "status", None) == "error" else "success"
+    events.append(
+        ToolResultEvent(
+            tool_name=tool_name,
+            content=content,
+            status=status,
+            tool_call_id=getattr(msg, "tool_call_id", "") or "",
+        )
+    )
 
 
 __all__ = ["messages_to_app_events"]

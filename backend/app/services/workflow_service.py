@@ -14,7 +14,7 @@ from pymongo import ReturnDocument
 from app.core.errors import ConflictError, NotFoundError, ValidationError
 from app.db.mongodb import get_database
 from app.models.base import utc_now
-from app.models.workflow import Workflow, WorkflowStatus
+from app.models.workflow import Workflow, WorkflowEdge, WorkflowNode, WorkflowStatus
 
 
 class WorkflowService:
@@ -36,14 +36,24 @@ class WorkflowService:
         description: str = "",
         tags: list[str] | None = None,
         created_by: str = "",
+        nodes: list[dict[str, Any]] | None = None,
+        edges: list[dict[str, Any]] | None = None,
     ) -> dict:
-        """Create a new Workflow template in draft status."""
+        """Create a new Workflow template in draft status.
+
+        ``nodes`` / ``edges`` 可选 — 默认为空（前端先建后画）；transfer
+        导入时直接携带完整图结构。
+        """
         wf = Workflow(
             name=name,
             description=description,
             tags=tags or [],
             created_by=created_by,
         )
+        if nodes is not None:
+            wf.nodes = [WorkflowNode(**n) for n in nodes]
+        if edges is not None:
+            wf.edges = [WorkflowEdge(**e) for e in edges]
         doc = wf.model_dump(by_alias=True)
         result = await WorkflowService._collection().insert_one(doc)
 
@@ -114,6 +124,30 @@ class WorkflowService:
         updates.pop("id", None)
 
         updates["updated_at"] = utc_now()
+
+        # nodes 全量替换时同步清洗 edges：剔除两端节点已不存在的边。
+        # 前端保存只发 nodes 不发 edges，$set 不动的话 DB 里旧 edges 会残留
+        # 对已删节点的引用——回显参与前端校验报「不存在的引用」，引擎
+        # _migrate_edges_to_next_nodes 还会把陈旧边复活回填。
+        if isinstance(updates.get("nodes"), list):
+            node_ids = {
+                n.get("node_id")
+                for n in updates["nodes"]
+                if isinstance(n, dict) and n.get("node_id")
+            }
+            raw_edges = updates.get("edges")
+            if raw_edges is None:
+                existing = await WorkflowService._collection().find_one(
+                    {"_id": workflow_id}, {"edges": 1}
+                )
+                raw_edges = (existing or {}).get("edges") or []
+            updates["edges"] = [
+                e
+                for e in raw_edges
+                if isinstance(e, dict)
+                and e.get("source") in node_ids
+                and e.get("target") in node_ids
+            ]
 
         updated = await WorkflowService._collection().find_one_and_update(
             {"_id": workflow_id},
@@ -216,7 +250,7 @@ class WorkflowService:
             await WorkflowRegistryService.register(
                 name=doc.get("name", ""),
                 description=doc.get("description", ""),
-                input_schema=_extract_input_schema(doc.get("nodes", [])),
+                input_schema=extract_input_schema(doc.get("nodes", [])),
                 workflow_id=workflow_id,
                 has_human_node=_has_human_node(doc.get("nodes", [])),
                 version=str(new_version),
@@ -362,22 +396,66 @@ class WorkflowService:
                     "message": f"边 '{edge_label}' 引用了不存在的目标节点 '{target}'",
                 })
 
-        # 5. All next_nodes references must target existing nodes
+        # 5. All routing references must target existing nodes —— 覆盖
+        #    next_nodes / gateway conditions+default_branch / parallel
+        #    branches / agent insufficient_branch，与运行时
+        #    WorkflowValidator 的 DANGLING_NEXT_TARGET 对齐，避免
+        #    发布通过、执行时才被校验拦下
         for node in nodes:
             if not isinstance(node, dict):
                 continue
-            next_nodes = node.get("config", {}).get("next_nodes", [])
-            if not isinstance(next_nodes, list):
-                continue
-            for nxt in next_nodes:
-                if not isinstance(nxt, dict):
-                    continue
-                target = nxt.get("target", "")
-                if target and target not in node_ids:
-                    node_label = node.get("label", node.get("node_id", ""))
+            config = node.get("config", {})
+            node_label = node.get("label") or node.get("node_id", "")
+
+            next_nodes = config.get("next_nodes", [])
+            if isinstance(next_nodes, list):
+                for nxt in next_nodes:
+                    if not isinstance(nxt, dict):
+                        continue
+                    target = nxt.get("target", "")
+                    if target and target not in node_ids:
+                        errors.append({
+                            "code": "MISSING_NODE_IN_NEXT_NODES",
+                            "message": f"节点 '{node_label}' 的 next_nodes 引用了不存在的目标节点 '{target}'",
+                        })
+
+            node_type = node.get("type", "")
+            if node_type == "gateway":
+                conditions = config.get("conditions", [])
+                if isinstance(conditions, list):
+                    for cond in conditions:
+                        if not isinstance(cond, dict):
+                            continue
+                        target = cond.get("target", "")
+                        if target and target not in node_ids:
+                            errors.append({
+                                "code": "MISSING_NODE_IN_NEXT_NODES",
+                                "message": f"节点 '{node_label}' 的网关条件分支引用了不存在的目标节点 '{target}'",
+                            })
+                default_branch = config.get("default_branch", "")
+                if default_branch and default_branch not in node_ids:
                     errors.append({
                         "code": "MISSING_NODE_IN_NEXT_NODES",
-                        "message": f"节点 '{node_label}' 的 next_nodes 引用了不存在的目标节点 '{target}'",
+                        "message": f"节点 '{node_label}' 的默认分支引用了不存在的目标节点 '{default_branch}'",
+                    })
+            elif node_type == "parallel":
+                branches = config.get("branches", [])
+                if isinstance(branches, list):
+                    for branch in branches:
+                        if not isinstance(branch, dict):
+                            continue
+                        start_node = branch.get("start_node", "")
+                        if start_node and start_node not in node_ids:
+                            errors.append({
+                                "code": "MISSING_NODE_IN_NEXT_NODES",
+                                "message": f"节点 '{node_label}' 的并行分支引用了不存在的目标节点 '{start_node}'",
+                            })
+            elif node_type == "agent":
+                insufficient = config.get("insufficient_branch", "")
+                if insufficient and insufficient not in node_ids:
+                    errors.append({
+                        "code": "MISSING_NODE_IN_NEXT_NODES",
+                        "message": f"节点 '{node_label}' 的信息不足分支引用了不存在的目标节点 '{insufficient}'",
                     })
 
         # ── Node config validation ──
@@ -428,6 +506,21 @@ class WorkflowService:
                         "details": {"node_id": node_id},
                     })
 
+        # ── 完整引擎校验（WorkflowValidator）──
+        # 上述手搓检查是历史最小集；引擎 validator 覆盖输出契约合法性、
+        # 循环结构（体/回边/收敛引用）、变量引用、环检测等。不在这里跑
+        # 意味着 API 直发（不经前端校验闸门）的工作流可以带病发布，
+        # 执行期才被拦下（实测复现：INVALID_RESPONSE_SCHEMA 发布通过）。
+        from app.engine.workflow.validator import WorkflowValidator
+
+        full = WorkflowValidator({"nodes": nodes, "edges": edges}).validate()
+        for issue in full.errors:
+            errors.append({
+                "code": issue.code,
+                "message": issue.message,
+                "details": {"node_id": issue.node_id},
+            })
+
         # Raise if any errors
         if errors:
             raise ValidationError(
@@ -437,12 +530,83 @@ class WorkflowService:
             )
 
 
-def _extract_input_schema(nodes: list[dict]) -> dict:
-    """Extract input schema from all start nodes in the workflow."""
+def extract_input_schema(nodes: list[dict]) -> dict:
+    """Extract input schema from the start node's output_variables.
+
+    The start node config stores variable definitions in ``output_variables``
+    (each item: ``{name, type, constraints: {required, default_value}}``),
+    which is what ``StartNodeExecutor`` reads at runtime. We build a JSON-schema-
+    like dict from these so the workflow registry knows what inputs the workflow
+    expects. Falls back to legacy ``config.input_schema`` if present.
+    """
     for node in nodes:
-        if isinstance(node, dict) and node.get("type") == "start":
-            return node.get("config", {}).get("input_schema", {})
+        if not (isinstance(node, dict) and node.get("type") == "start"):
+            continue
+        config = node.get("config", {})
+        output_vars = config.get("output_variables", [])
+        if output_vars:
+            properties: dict[str, dict] = {}
+            required: list[str] = []
+            for var in output_vars:
+                if not isinstance(var, dict):
+                    continue
+                name = var.get("name")
+                if not name:
+                    continue
+                properties[name] = {"type": var.get("type", "text")}
+                if var.get("constraints", {}).get("required"):
+                    required.append(name)
+            return {"type": "object", "properties": properties, "required": required}
+        # Legacy fallback: older configs may store a raw input_schema dict.
+        return config.get("input_schema", {})
     return {}
+
+
+def validate_workflow_input(input_data: dict, input_schema: dict) -> None:
+    """Validate input data against the workflow's input schema.
+
+    Raises ValidationError if validation fails. Shared by entry points that
+    create tasks from user-supplied input (ext invoke + manual task create)
+    so missing required fields fail fast instead of failing at runtime.
+    """
+    required = input_schema.get("required", [])
+    properties = input_schema.get("properties", {})
+
+    missing = [k for k in required if k not in input_data]
+    if missing:
+        raise ValidationError(
+            code="INPUT_VALIDATION_FAILED",
+            message=f"Input validation failed: missing required fields: {missing}",
+        )
+
+    # Type check for provided fields
+    for key, value in input_data.items():
+        if key in properties:
+            expected_type = properties[key].get("type")
+            if expected_type and not _check_type(value, expected_type):
+                raise ValidationError(
+                    code="INPUT_VALIDATION_FAILED",
+                    message=(
+                        f"Input validation failed: field '{key}' "
+                        f"expected type '{expected_type}'"
+                    ),
+                )
+
+
+def _check_type(value: object, expected_type: str) -> bool:
+    """Check if a value matches the expected JSON schema type."""
+    type_map = {
+        "string": str,
+        "integer": int,
+        "number": (int, float),
+        "boolean": bool,
+        "array": list,
+        "object": dict,
+    }
+    expected = type_map.get(expected_type)
+    if expected is None:
+        return True  # unknown type, skip check
+    return isinstance(value, expected)
 
 
 def _has_human_node(nodes: list[dict]) -> bool:

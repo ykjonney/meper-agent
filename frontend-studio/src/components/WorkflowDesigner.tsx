@@ -12,30 +12,36 @@
  * 三栏编辑器由 features/workflow-editor 提供（@xyflow/react 画布）。
  * 无 props — 自管理状态，与 App 的 mock workflows 解耦。
  */
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Play, Save, Upload, Loader2, X, Clock, Pencil, ChevronsLeft, ChevronsRight } from 'lucide-react'
+import { Play, Save, Upload, Loader2, ArrowLeft, Pencil, ChevronsLeft, ChevronsRight, Layers, Trash2 } from 'lucide-react'
 import {
   workflowsApi,
   workflowKeys,
   type WorkflowDetail,
   type WorkflowSummary,
 } from '../services/workflows-api'
+import { agentApi, agentKeys } from '../services/agent-api'
+import { toolsApi, toolKeys } from '../services/tools-api'
+import { userToolsApi, userToolKeys } from '../services/user-tools-api'
+import { modelApi, modelKeys } from '../services/model-api'
 import {
-  tasksApi,
-  type TaskDetail,
-  type TimelineEvent,
-  type TaskStatusValue,
-} from '../services/tasks-api'
+  AgentInfoContext,
+  ToolNameContext,
+  type AgentInfo,
+} from '../features/workflow-editor/agent-info'
 import type { WorkflowNode } from '../services/types'
+import { materializeLoopBodies } from '../features/workflow-editor/utils/loop-derive'
+import { useWorkflowExecution } from '../hooks/useWorkflowExecution'
+import { usePermission } from '../hooks/use-permission'
 import WorkflowNodePalette from '../features/workflow-editor/WorkflowNodePalette'
 import WorkflowCanvas from '../features/workflow-editor/WorkflowCanvas'
 import WorkflowNodeConfigPanel from '../features/workflow-editor/WorkflowNodeConfigPanel'
 import ExecuteInputDialog from '../features/workflow-editor/ExecuteInputDialog'
+import { TaskTraceModal } from '../features/workflow-editor/TaskTraceModal'
 import { validateWorkflow } from '../features/workflow-editor/utils/workflow-validator'
-import type { VariableDefinition } from '../features/workflow-editor/utils/variable-types'
-import { Button, Tag, Input } from './ui'
 import { toast } from './ui/toast'
+import { confirmDialog } from './ui/confirm'
 
 /* ─── helpers ─── */
 
@@ -44,116 +50,10 @@ function isDraftOrPublished(status: string): boolean {
   return status === 'draft' || status === 'published'
 }
 
-const STATUS_LABEL: Record<string, { text: string; color: string }> = {
-  draft: { text: '草稿', color: '#64748B' },
-  published: { text: '已发布', color: '#10B981' },
-  archived: { text: '已归档', color: '#94A3B8' },
-}
-
-const TASK_STATUS_META: Record<string, { text: string; color: string }> = {
-  pending: { text: '排队中', color: '#64748B' },
-  running: { text: '运行中', color: '#3B82F6' },
-  waiting_human: { text: '等待人工', color: '#F97316' },
-  completed: { text: '已完成', color: '#10B981' },
-  failed: { text: '失败', color: '#EF4444' },
-  cancelled: { text: '已取消', color: '#94A3B8' },
-}
-
-/** 终态任务状态（轮询在这些状态停止） */
-const TERMINAL_TASK_STATUSES: TaskStatusValue[] = ['completed', 'failed', 'cancelled']
-
-function formatTime(ts: string): string {
-  if (!ts) return ''
-  try {
-    return new Date(ts).toLocaleString('zh-CN', { hour12: false })
-  } catch {
-    return ts
-  }
-}
-
-/* ─── Timeline 追踪弹窗 ─── */
-
-function TaskTraceModal({ task, onClose }: { task: TaskDetail | null; onClose: () => void }) {
-  if (!task) return null
-  const meta = TASK_STATUS_META[task.status] ?? { text: task.status, color: '#64748B' }
-  const timeline: TimelineEvent[] = task.timeline ?? []
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm" onClick={onClose}>
-      <div
-        className="bg-[#18181b] rounded-xl shadow-2xl w-[640px] max-h-[80vh] flex flex-col border border-[#27272a]"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#27272a]">
-          <div className="flex items-center gap-2">
-            <Clock size={14} className="text-[#1E5EFF]" />
-            <span className="text-sm font-medium text-[#fafafa]">执行追踪</span>
-            <Tag color={meta.color}>{meta.text}</Tag>
-          </div>
-          <X size={16} className="text-[#71717a] cursor-pointer hover:text-[#fafafa]" onClick={onClose} />
-        </div>
-
-        <div className="px-5 py-3 border-b border-[#27272a] grid grid-cols-3 gap-3 text-[11px]">
-          <div>
-            <div className="text-[#71717a]">任务 ID</div>
-            <div className="text-[#fafafa] font-mono truncate">{task.id}</div>
-          </div>
-          <div>
-            <div className="text-[#71717a]">版本</div>
-            <div className="text-[#fafafa] font-mono">{task.workflow_version}</div>
-          </div>
-          <div>
-            <div className="text-[#71717a]">创建时间</div>
-            <div className="text-[#fafafa]">{formatTime(task.created_at)}</div>
-          </div>
-        </div>
-
-        {task.error && (
-          <div className="mx-5 mt-3 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-[11px]">
-            <div className="text-red-400 font-medium mb-1">执行失败：{task.error.error_code}</div>
-            <div className="text-red-400 font-mono break-all">{task.error.error_message}</div>
-            {task.error.node_id && <div className="text-red-400/70 mt-1">失败节点：{task.error.node_id}</div>}
-          </div>
-        )}
-
-        <div className="flex-1 overflow-y-auto px-5 py-4">
-          {timeline.length === 0 ? (
-            <p className="text-xs text-[#71717a] text-center py-6">暂无执行事件</p>
-          ) : (
-            <div className="space-y-2">
-              {timeline.map((evt, idx) => (
-                <div key={idx} className="flex gap-3 text-[11px] leading-relaxed">
-                  <span className="text-[#71717a] font-mono shrink-0 w-32">
-                    {formatTime(evt.timestamp)}
-                  </span>
-                  <span
-                    className={`shrink-0 w-2 h-2 rounded-full mt-1.5 ${
-                      evt.event_type === 'node_failed' || evt.event_type === 'error'
-                        ? 'bg-red-500'
-                        : evt.event_type === 'node_complete' || evt.event_type === 'workflow_completed'
-                          ? 'bg-green-500'
-                          : evt.event_type === 'node_start'
-                            ? 'bg-blue-500'
-                            : 'bg-[#52525b]'
-                    }`}
-                  />
-                  <div className="flex-1 min-w-0">
-                    <span className="text-[#1E5EFF] font-mono">{evt.event_type}</span>
-                    {evt.actor && <span className="text-[#71717a]"> · {evt.actor}</span>}
-                    {evt.data && Object.keys(evt.data).length > 0 && (
-                      <pre className="text-[10px] text-slate-400 mt-0.5 whitespace-pre-wrap break-all font-mono">
-                        {JSON.stringify(evt.data)}
-                      </pre>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  )
+const STATUS_PILL: Record<string, { text: string; cls: string }> = {
+  draft: { text: '草稿', cls: 'af-pill af-pill-wait' },
+  published: { text: '已发布', cls: 'af-pill af-pill-ok' },
+  archived: { text: '已归档', cls: 'af-pill af-pill-neutral' },
 }
 
 /* ─── Main Component ─── */
@@ -173,6 +73,8 @@ export function WorkflowDesigner({
   onCreated?: (id: string) => void
 }) {
   const queryClient = useQueryClient()
+  // 写权限门控：无 workflow:write 的用户隐藏保存/发布按钮（画布查看、执行不受影响）
+  const canWrite = usePermission('workflow:write')
   const [internalWorkflowId, setInternalWorkflowId] = useState<string | null>(null)
   // Controlled id wins when provided; otherwise fall back to internal selection.
   const selectedWorkflowId = controlledWorkflowId ?? internalWorkflowId
@@ -186,18 +88,22 @@ export function WorkflowDesigner({
   // instead of the stale workflowDetail.name so the workflow can be renamed.
   const [nameDraft, setNameDraft] = useState('')
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
+  // 未保存刷新/关闭保护——循环步骤在主画布不可见，丢改动尤其难察觉
+  useEffect(() => {
+    if (!hasUnsavedChanges) return
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handler)
+    return () => window.removeEventListener('beforeunload', handler)
+  }, [hasUnsavedChanges])
   // 左侧节点类型面板收缩态（收缩后仅图标列 + Tooltip）
   const [paletteCollapsed, setPaletteCollapsed] = useState(true)
   const [dirtySinceLoad, setDirtySinceLoad] = useState(false)
 
-  // 执行任务追踪弹窗 + 轮询
-  const [trackingTask, setTrackingTask] = useState<TaskDetail | null>(null)
-  const [traceOpen, setTraceOpen] = useState(false)
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
-
-  // 执行参数输入弹窗（开始节点声明了 output_variables 时先收集输入）
-  const [execInputOpen, setExecInputOpen] = useState(false)
-  const [execInputVariables, setExecInputVariables] = useState<VariableDefinition[]>([])
+  // 工作流执行（建任务 + 轮询 + 追踪弹窗 + 输入参数弹窗）—— 详情页与卡片列表页共用
+  const exec = useWorkflowExecution()
 
   /* ─── 工作流列表 ─── */
   const { data: listData, isLoading: listLoading } = useQuery({
@@ -242,6 +148,10 @@ export function WorkflowDesigner({
     setDirtySinceLoad(true)
   }, [])
 
+  // 画布视图过滤（循环体成员隐藏）已移入 WorkflowCanvas 内部：渲染用过滤
+  // 子集、结构性变更用全量集，两套节点集不再可能漂移（曾因拖拽/落点基于
+  // 渲染子集重建而抹除隐藏成员，面板表现为"步骤列表丢失"）。
+
   const handleNodeChange = useCallback((updated: WorkflowNode) => {
     setNodes((prev) => prev.map((n) => (n.node_id === updated.node_id ? updated : n)))
     setSelectedNode(updated)
@@ -251,7 +161,10 @@ export function WorkflowDesigner({
 
   const handleNodeDelete = useCallback((nodeId: string) => {
     setNodes((prev) => {
-      // 同步移除其他节点 next_nodes/conditions 中对该节点的引用
+      // 同步移除其他节点对被删节点的全部引用（漏一类都会变成悬空引用，
+      // 保存后在运行期被 DANGLING_NEXT_TARGET 校验拦下，且画布上看不见）：
+      // next_nodes / gateway conditions+default_branch / parallel branches /
+      // agent insufficient_branch
       return prev
         .filter((n) => n.node_id !== nodeId)
         .map((n) => {
@@ -267,13 +180,29 @@ export function WorkflowDesigner({
             )
             if (config.default_branch === nodeId) config.default_branch = ''
           }
+          if (n.type === 'parallel' && Array.isArray(config.branches)) {
+            config.branches = (config.branches as Array<{ start_node?: string }>).filter(
+              (b) => b.start_node !== nodeId,
+            )
+          }
+          if (config.insufficient_branch === nodeId) {
+            config.insufficient_branch = null
+          }
+          // 循环体成员被删：从所属 loop 的 body/起点同步移除
+          if (n.type === 'loop' && Array.isArray(config.body)) {
+            config.body = (config.body as string[]).filter((m) => m !== nodeId)
+            if (config.body_entry === nodeId) {
+              config.body_entry = ((config.body as string[])[0] ?? '')
+            }
+          }
           return { ...n, config }
         })
     })
-    setSelectedNode(null)
+    // 删除循环节点 → 若面板正选中它则关闭
+    setSelectedNode((cur) => (cur?.node_id === nodeId ? null : cur))
     setHasUnsavedChanges(true)
     setDirtySinceLoad(true)
-  }, [])
+  }, [nodes])
 
   /* ─── 保存 ─── */
   const saveMutation = useMutation({
@@ -296,7 +225,9 @@ export function WorkflowDesigner({
       // (Workflow.name has min_length=1).
       name: nameDraft.trim() || workflowDetail.name,
       description: workflowDetail.description,
-      nodes,
+      // loop 节点的循环体从画布连线自动推导物化（用户零概念配置）：
+      // 体尾连回循环节点 = 回边，推导结果写入 config.body/body_entry
+      nodes: materializeLoopBodies(nodes),
     })
   }, [selectedWorkflowId, workflowDetail, nameDraft, nodes, saveMutation])
 
@@ -344,124 +275,204 @@ export function WorkflowDesigner({
     })
   }, [createMutation])
 
-  /* ─── 执行：POST /tasks + 轮询 GET /tasks/{id} ─── */
-  // 清理轮询定时器
-  useEffect(() => {
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current)
-    }
-  }, [])
-
-  const [executing, setExecuting] = useState(false)
-
-  const stopPolling = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-  }, [])
-
-  const pollTask = useCallback(
-    (taskId: string) => {
-      stopPolling()
-      pollRef.current = setInterval(async () => {
-        try {
-          const detail = await tasksApi.get(taskId)
-          setTrackingTask(detail)
-          if (TERMINAL_TASK_STATUSES.includes(detail.status)) {
-            stopPolling()
-            setExecuting(false)
-          }
-        } catch (err) {
-          stopPolling()
-          setExecuting(false)
-          toast.error(err instanceof Error ? err.message : '轮询任务失败', { duration: 0 })
-        }
-      }, 2000)
+  /* ─── 删除（编辑器内删除后回列表）─── */
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => workflowsApi.remove(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: workflowKeys.lists() })
+      toast.success('工作流已删除')
+      onBack?.()
     },
-    [stopPolling],
-  )
+    onError: (e: unknown) => toast.error((e as Error).message || '删除失败'),
+  })
 
-  /** 真正发起执行：创建任务 + 轮询 + 打开追踪弹窗 */
-  const runWorkflow = useCallback(
-    async (input: Record<string, unknown>) => {
-      if (!selectedWorkflowId) return
-      setExecuting(true)
-      setTraceOpen(true)
-      try {
-        const task = await tasksApi.create({
-          workflow_id: selectedWorkflowId,
-          input,
-        })
-        setTrackingTask(task)
-        pollTask(task.id)
-      } catch (err) {
-        setExecuting(false)
-        toast.error(err instanceof Error ? err.message : '创建执行任务失败', { duration: 0 })
-      }
-    },
-    [selectedWorkflowId, pollTask],
-  )
-
-  const handleExecute = useCallback(async () => {
+  const handleDelete = useCallback(async () => {
     if (!selectedWorkflowId || !workflowDetail) return
-    if (workflowDetail.status !== 'published') {
-      toast.error('只有已发布的工作流才能执行，请先发布', { duration: 0 })
-      return
-    }
+    const ok = await confirmDialog({
+      title: `删除工作流「${nameDraft.trim() || workflowDetail.name}」？`,
+      description: '删除后不可恢复。',
+      okText: '删除',
+      danger: true,
+    })
+    if (ok) deleteMutation.mutate(selectedWorkflowId)
+  }, [selectedWorkflowId, workflowDetail, nameDraft, deleteMutation, onBack])
 
-    // 开始节点是否声明了输入变量 —— 有则先弹窗收集，无则直接执行
-    const startNode = nodes.find((n) => n.type === 'start')
-    const outputVars = (startNode?.config?.output_variables as VariableDefinition[] | undefined) ?? []
-    const hasInput = Array.isArray(outputVars) && outputVars.length > 0
-    if (hasInput) {
-      setExecInputVariables(outputVars)
-      setExecInputOpen(true)
-      return
-    }
-    runWorkflow({})
-  }, [selectedWorkflowId, workflowDetail, nodes, runWorkflow])
-
-  /** 执行参数弹窗提交 */
-  const handleExecInputSubmit = useCallback(
-    (values: Record<string, unknown>) => {
-      setExecInputOpen(false)
-      runWorkflow(values)
-    },
-    [runWorkflow],
-  )
-
-  const closeTrace = useCallback(() => {
-    setTraceOpen(false)
-    stopPolling()
-  }, [stopPolling])
+  /* ─── 执行：委托 useWorkflowExecution（建任务 + 轮询 + 追踪弹窗）─── */
+  const handleExecute = useCallback(() => {
+    if (!selectedWorkflowId) return
+    exec.execute(selectedWorkflowId, workflowDetail ?? undefined)
+  }, [selectedWorkflowId, workflowDetail, exec])
 
   const currentStatus = workflowDetail?.status
-  const canExecute = currentStatus === 'published' && !executing
+  const canExecute = currentStatus === 'published' && !exec.executing
+
+  /* ─── agents/tools 实时映射：注入画布节点卡解析名称/模型（与
+     AgentNodeConfig/ToolNodeConfig 共享 react-query 缓存，
+     存量节点无需重选）─── */
+  const { data: agentsData } = useQuery({
+    queryKey: agentKeys.list({ page: 1, page_size: 100, status: 'published' }),
+    queryFn: () => agentApi.list({ page: 1, page_size: 100, status: 'published' }),
+  })
+  const agentInfoMap = useMemo(() => {
+    const map: Record<string, AgentInfo> = {}
+    for (const a of agentsData?.items ?? []) {
+      map[a.id] = { name: a.name, model: a.default_model }
+    }
+    return map
+  }, [agentsData])
+  /* 模型注册表：default_model 可能存 model_xxx ULID——解析为可读显示名
+     （注册表 name > model_id，纯文本引用原样透传）。 */
+  const { data: modelsData } = useQuery({
+    queryKey: modelKeys.list({ page: 1, page_size: 100 }),
+    queryFn: () => modelApi.list({ page: 1, page_size: 100 }),
+  })
+  const modelDisplayName = useMemo(() => {
+    const byId = new Map<string, string>()
+    for (const m of modelsData?.items ?? []) {
+      byId.set(m.id, m.name || m.model_id)
+    }
+    return (ref: string) => byId.get(ref) ?? ref
+  }, [modelsData])
+  const resolvedAgentInfoMap = useMemo(
+    () => Object.fromEntries(
+      Object.entries(agentInfoMap).map(([id, info]) => [
+        id, { ...info, model: modelDisplayName(info.model) },
+      ]),
+    ),
+    [agentInfoMap, modelDisplayName],
+  )
+  const { data: toolsData } = useQuery({
+    queryKey: toolKeys.list({ page: 1, page_size: 100 }),
+    queryFn: () => toolsApi.list({ page: 1, page_size: 100 }),
+  })
+  // 组织库「已开启」工具——节点卡显示名兜底同一 map
+  const { data: enabledToolsData } = useQuery({
+    queryKey: userToolKeys.enabled(),
+    queryFn: () => userToolsApi.listEnabled(),
+  })
+  const toolNameMap = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const t of toolsData?.items ?? []) map[t.id] = t.name
+    for (const t of enabledToolsData ?? []) map[t.id] = t.name
+    return map
+  }, [toolsData, enabledToolsData])
 
   /* ─── render ─── */
   return (
-    <div className="flex flex-col h-full gap-4">
-      {/* 主体（顶栏已移除：选择器/新建下线，关闭按钮并入画布左上浮动栏）*/}
+    <div className="flex flex-col h-full">
       {!selectedWorkflowId ? (
-        <div className="bg-[#18181b] rounded-2xl border border-[#27272a] p-16 text-center text-sm text-[#71717a]">
+        <div className="bg-panel rounded-2xl border border-line p-16 text-center text-sm text-ink-dim">
           {listLoading ? '加载工作流列表...' : '请新建或选择一个工作流开始编辑'}
         </div>
       ) : detailLoading && nodes.length === 0 ? (
-        <div className="bg-[#18181b] rounded-2xl border border-[#27272a] p-16 text-center text-sm text-[#71717a]">
-          <Loader2 size={20} className="animate-spin mx-auto mb-2 text-[#1E5EFF]" />
+        <div className="bg-panel rounded-2xl border border-line p-16 text-center text-sm text-ink-dim">
+          <Loader2 size={20} className="animate-spin mx-auto mb-2 text-link" />
           载入工作流详情...
         </div>
       ) : (
         <>
-          {/* 三栏编辑器（flex：Palette 可收缩、ConfigPanel 未选中时隐藏，画布占满中间）*/}
+          {/* 固定顶栏：返回 / 面包屑 / 名称 / 状态 / 版本 —— 不随画布滚动（UX 约定） */}
+          <div className="shrink-0 flex items-center gap-3 px-1 pb-3 border-b border-line mb-3">
+            {onBack && (
+              <button
+                onClick={onBack}
+                title="返回工作流列表"
+                className="p-1.5 rounded-lg text-ink-dim hover:text-ink hover:bg-raise transition-colors cursor-pointer shrink-0"
+              >
+                <ArrowLeft size={16} />
+              </button>
+            )}
+            <div className="flex items-center gap-2 text-xs text-ink-dim min-w-0 shrink-0">
+              <Layers size={14} className="shrink-0" />
+              <span className="whitespace-nowrap">工作流</span>
+              <span className="text-ink-faint">/</span>
+            </div>
+            {/* 名称就地编辑（修订线：衬线斜体，hover 铅笔，focus 下划线） */}
+            <div className="group/name flex items-center gap-1 min-w-0">
+              <input
+                value={nameDraft}
+                onChange={(e) => {
+                  setNameDraft(e.target.value)
+                  setHasUnsavedChanges(true)
+                  setDirtySinceLoad(true)
+                }}
+                placeholder="工作流名称"
+                title="修改工作流名称（保存后生效）"
+                className="w-44 bg-transparent border-0 border-b border-transparent focus:border-b-line-strong hover:border-b-line text-[15px] font-bold text-ink placeholder:text-ink-faint focus:outline-none px-0 truncate"
+                style={{ fontFamily: 'var(--font-serif)' }}
+              />
+              <Pencil size={11} className="text-ink-faint opacity-0 group-hover/name:opacity-100 shrink-0 transition-opacity" />
+            </div>
+            {workflowDetail && (
+              <span className={STATUS_PILL[currentStatus ?? 'draft']?.cls ?? 'af-pill af-pill-neutral'}>
+                {STATUS_PILL[currentStatus ?? 'draft']?.text ?? currentStatus}
+              </span>
+            )}
+            {workflowDetail && (
+              <span className="text-[11px] text-ink-faint font-mono whitespace-nowrap hidden md:inline">
+                v{workflowDetail.version} · {nodes.length} 节点
+              </span>
+            )}
+            {hasUnsavedChanges && (
+              <span className="af-pill af-pill-wait shrink-0">未保存</span>
+            )}
+
+            {/* 右侧操作区 */}
+            <div className="ml-auto flex items-center gap-2 shrink-0">
+              {canWrite && (
+                <button
+                  onClick={handleSave}
+                  disabled={!hasUnsavedChanges || saveMutation.isPending}
+                  title={!hasUnsavedChanges ? '没有需要保存的修改' : '保存修改'}
+                  className="af-btn af-btn-ghost border border-line disabled:opacity-50"
+                >
+                  {saveMutation.isPending ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                  保存
+                </button>
+              )}
+              {canWrite && (
+                <button
+                  onClick={handlePublish}
+                  disabled={hasUnsavedChanges || !isDraftOrPublished(currentStatus ?? '') || publishMutation.isPending}
+                  title={hasUnsavedChanges ? '请先保存' : !isDraftOrPublished(currentStatus ?? '') ? '当前状态不可发布' : '发布工作流'}
+                  className="af-btn af-btn-ghost border border-line disabled:opacity-50"
+                >
+                  {publishMutation.isPending ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                  发布
+                </button>
+              )}
+              <button
+                onClick={handleExecute}
+                disabled={!canExecute}
+                title={!canExecute ? '需先发布后执行' : exec.executing ? '执行中，点击查看追踪' : '执行工作流'}
+                className="af-btn af-btn-primary disabled:opacity-50"
+              >
+                {exec.executing ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+                {exec.executing ? '执行中' : '执行'}
+              </button>
+              {canWrite && (
+                <button
+                  onClick={() => void handleDelete()}
+                  disabled={deleteMutation.isPending}
+                  title="删除工作流"
+                  className="af-btn af-btn-ghost border border-line text-sig-fail hover:bg-sig-fail-soft hover:border-sig-fail/40 disabled:opacity-50"
+                >
+                  {deleteMutation.isPending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 三栏编辑器（Palette 可收缩、ConfigPanel 未选中时隐藏，画布占满中间） */}
+          <AgentInfoContext.Provider value={resolvedAgentInfoMap}>
+          <ToolNameContext.Provider value={toolNameMap}>
           <div className="flex flex-col xl:flex-row gap-3 flex-1 min-h-0">
-            {/* 左：Palette（可收缩）*/}
-            <div className={`shrink-0 ${paletteCollapsed ? 'w-14' : 'w-56'} flex flex-col bg-[#18181b] rounded-xl border border-[#27272a] overflow-hidden transition-[width] duration-200`}>
+            {/* 左：Palette（可收缩） */}
+            <div className={`shrink-0 ${paletteCollapsed ? 'w-14' : 'w-56'} flex flex-col bg-panel rounded-xl border border-line overflow-hidden transition-[width] duration-200`}>
               <button
                 onClick={() => setPaletteCollapsed((v) => !v)}
                 title={paletteCollapsed ? '展开节点类型' : '收起节点类型'}
-                className="shrink-0 flex items-center gap-1.5 px-2 py-2 text-[11px] font-medium text-[#a1a1aa] hover:text-[#fafafa] hover:bg-[#1E5EFF]/10 transition-colors cursor-pointer border-b border-[#27272a]"
+                className="shrink-0 flex items-center gap-1.5 px-2 py-2 text-[11px] font-medium text-ink-dim hover:text-ink hover:bg-brand-soft transition-colors cursor-pointer border-b border-line"
               >
                 {paletteCollapsed ? (
                   <ChevronsRight className="w-3.5 h-3.5 mx-auto" />
@@ -477,54 +488,8 @@ export function WorkflowDesigner({
               </div>
             </div>
 
-            {/* 中：Canvas + 浮动操作栏（画布左上角，不占顶部行）*/}
-            <div className="flex-1 min-w-0 relative bg-[#09090b] rounded-xl border border-[#27272a] overflow-hidden">
-              <div className="absolute top-3 left-3 z-20 flex items-center gap-2 px-2 py-1.5 rounded-lg bg-[#18181b]/80 backdrop-blur border border-[#27272a] shadow-lg">
-                {/* 关闭编辑（返回列表）*/}
-                {onBack && (
-                  <button
-                    onClick={onBack}
-                    title="关闭编辑"
-                    className="p-1 rounded-md text-[#71717a] hover:text-[#fafafa] hover:bg-[#1E5EFF]/10 transition-colors cursor-pointer"
-                  >
-                    <X size={14} />
-                  </button>
-                )}
-                {/* 名称（保存后生效）*/}
-                <div className="flex items-center gap-1.5 px-2 h-7 rounded-md bg-[#121214] border border-[#27272a] focus-within:border-[#1E5EFF]/60 transition-colors">
-                  <Pencil size={12} className="text-[#71717a] shrink-0" />
-                  <input
-                    value={nameDraft}
-                    onChange={(e) => {
-                      setNameDraft(e.target.value)
-                      setHasUnsavedChanges(true)
-                      setDirtySinceLoad(true)
-                    }}
-                    placeholder="工作流名称"
-                    title="修改工作流名称（保存后生效）"
-                    className="w-32 bg-transparent text-xs text-[#fafafa] placeholder-[#52525b] focus:outline-none font-medium"
-                  />
-                </div>
-                {/* 当前状态 */}
-                {workflowDetail && (
-                  <Tag color={STATUS_LABEL[currentStatus ?? 'draft']?.color ?? '#64748B'}>
-                    {STATUS_LABEL[currentStatus ?? 'draft']?.text ?? currentStatus}
-                  </Tag>
-                )}
-                {workflowDetail && (
-                  <span className="text-[10px] text-[#71717a] whitespace-nowrap">v{workflowDetail.version} · {nodes.length}节点</span>
-                )}
-                {hasUnsavedChanges && <Tag color="#F59E0B">未保存</Tag>}
-                <Button size="small" icon={<Save size={13} />} onClick={handleSave} loading={saveMutation.isPending} disabled={!hasUnsavedChanges}>
-                  保存
-                </Button>
-                <Button size="small" type="primary" icon={<Upload size={13} />} onClick={handlePublish} loading={publishMutation.isPending} disabled={hasUnsavedChanges || !isDraftOrPublished(currentStatus ?? '')}>
-                  发布
-                </Button>
-                <Button size="small" type="primary" icon={executing ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} onClick={handleExecute} disabled={!canExecute}>
-                  {executing ? '执行中' : '执行'}
-                </Button>
-              </div>
+            {/* 中：Canvas（画布区无浮动栏，操作全部收进固定顶栏） */}
+            <div className="flex-1 min-w-0 relative bg-well rounded-xl border border-line overflow-hidden">
               <WorkflowCanvas
                 workflowNodes={nodes}
                 selectedNodeId={selectedNode?.node_id ?? null}
@@ -534,32 +499,44 @@ export function WorkflowDesigner({
               />
             </div>
 
-            {/* 右：ConfigPanel（仅选中节点时渲染；未选中时画布占满）*/}
+            {/* 右：ConfigPanel（仅选中节点时渲染；全高滚动） */}
             {selectedNode && (
-              <div className="shrink-0 w-96 overflow-y-auto scrollbar-custom">
+              <div className="shrink-0 w-96 xl:w-[22rem] min-h-0 overflow-y-auto scrollbar-custom">
                 <WorkflowNodeConfigPanel
                   selectedNode={selectedNode}
                   allNodes={nodes}
                   onNodeChange={handleNodeChange}
                   onNodeDelete={handleNodeDelete}
+                  onNodesChange={(next) => {
+                    setNodes(next)
+                    setHasUnsavedChanges(true)
+                    setDirtySinceLoad(true)
+                    // 结构性变更后同步选中节点对象（config 已变，防面板持旧快照）
+                    setSelectedNode((cur) =>
+                      cur ? (next.find((n) => n.node_id === cur.node_id) ?? null) : cur,
+                    )
+                  }}
+                  onSelectNode={setSelectedNode}
                 />
               </div>
             )}
           </div>
+          </ToolNameContext.Provider>
+          </AgentInfoContext.Provider>
         </>
       )}
 
       {/* 执行追踪弹窗 */}
-      {traceOpen && (
-        <TaskTraceModal task={trackingTask} onClose={closeTrace} />
+      {exec.traceOpen && (
+        <TaskTraceModal task={exec.trackingTask} onClose={exec.closeTrace} />
       )}
 
       {/* 执行参数输入弹窗 */}
       <ExecuteInputDialog
-        open={execInputOpen}
-        variables={execInputVariables}
-        onCancel={() => setExecInputOpen(false)}
-        onSubmit={handleExecInputSubmit}
+        open={exec.execInputOpen}
+        variables={exec.execInputVariables}
+        onCancel={exec.cancelInput}
+        onSubmit={exec.submitInput}
       />
     </div>
   )

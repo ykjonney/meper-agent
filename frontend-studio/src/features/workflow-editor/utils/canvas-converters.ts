@@ -3,6 +3,7 @@
  */
 import type { Node, Edge } from '@xyflow/react'
 import type { WorkflowNode, WorkflowEdge, NextNodeRef } from '../../../services/workflows-api'
+import { deriveLoopChain } from './loop-derive'
 
 /** xyflow 自定义节点的 data 类型 */
 export interface WorkflowNodeData extends Record<string, unknown> {
@@ -16,17 +17,44 @@ export interface WorkflowNodeData extends Record<string, unknown> {
   typeBg: string
   /** 节点标签 */
   label: string
+  /** 是否为某 loop 的 body 成员（画布 🔁 标记） */
+  isInLoop?: boolean
+  /** loop 体成员节点（链序——卡片上逐行展示步骤；成员不在画布渲染集，需 allNodes 解析） */
+  loopSteps?: WorkflowNode[]
   /** 是否被选中 */
   isSelected?: boolean
 }
 
 /**
  * 将 WorkflowNode 数组转为 xyflow Node 数组。
+ *
+ * @param allNodes 全量节点集（含被画布隐藏的循环体成员）——loop 节点的
+ *   loopSteps 解析用；缺省回退 workflowNodes 自身。
  */
 export function toXyflowNodes(
   workflowNodes: WorkflowNode[],
   selectedNodeId?: string | null,
+  allNodes?: WorkflowNode[],
 ): Node<WorkflowNodeData>[] {
+  const lookup = allNodes ?? workflowNodes
+  const lookupById = new Map(lookup.map((n) => [n.node_id, n]))
+  // loop body 成员集合（画布 🔁 标记用：一眼看出谁在循环里）+
+  // loop 节点的链序步骤（卡片逐行展示用）
+  const loopMembers = new Set<string>()
+  const loopStepsByLoop = new Map<string, WorkflowNode[]>()
+  for (const wn of workflowNodes) {
+    if (wn.type === 'loop') {
+      const body = (wn.config?.body as string[]) ?? []
+      for (const m of body) loopMembers.add(m)
+      const chain = deriveLoopChain(lookup, wn.node_id)
+      const ordered =
+        chain.length >= body.length ? chain : [...chain, ...body.filter((id) => !chain.includes(id))]
+      loopStepsByLoop.set(
+        wn.node_id,
+        ordered.map((id) => lookupById.get(id)).filter((x): x is WorkflowNode => !!x),
+      )
+    }
+  }
   return workflowNodes.map((wn) => {
     const typeLabel = getTypeLabel(wn.type)
     const typeColor = getTypeColor(wn.type)
@@ -42,6 +70,8 @@ export function toXyflowNodes(
         typeBg,
         label: wn.label || typeLabel,
         isSelected: wn.node_id === selectedNodeId,
+        isInLoop: loopMembers.has(wn.node_id),
+        loopSteps: wn.type === 'loop' ? loopStepsByLoop.get(wn.node_id) : undefined,
       },
     }
   })
@@ -60,10 +90,8 @@ export function toXyflowEdges(
     label: we.label || undefined,
     type: 'default',
     animated: !!we.condition,
-    style: we.condition
-      ? { stroke: '#8B5CF6', strokeWidth: 2, borderRadius: 8 }
-      : { stroke: '#94A3B8', strokeWidth: 1.5 },
-    labelStyle: { fontSize: 10, color: '#64748B' },
+    // 颜色交给 index.css react-flow 主题层按 className 控制（与派生边同路径）
+    className: we.condition ? 'workflow-edge--condition' : undefined,
     data: { workflowEdge: we },
   }))
 }
@@ -83,26 +111,28 @@ export function fromXyflowNodes(
   })
 }
 
-/* ─── 内联类型元数据（避免循环依赖） ─── */
-
-const TYPE_META: Record<string, { label: string; color: string; bg: string }> = {
-  start: { label: '开始', color: '#10B981', bg: '#D1FAE5' },
-  end: { label: '结束', color: '#EF4444', bg: '#FEE2E2' },
-  agent: { label: 'Agent', color: '#3B82F6', bg: '#DBEAFE' },
-  tool: { label: '工具', color: '#F59E0B', bg: '#FEF3C7' },
-  gateway: { label: '网关', color: '#8B5CF6', bg: '#EDE9FE' },
-  parallel: { label: '并行', color: '#06B6D4', bg: '#CFFAFE' },
-  human: { label: '人工审批', color: '#F97316', bg: '#FFF7ED' },
+/* ─── 内联类型元数据（避免循环依赖；node-type-configs.ts 复用此处取色） ───
+   类型色收敛版（对齐 Harness 降饱和色板）：颜色只出现在图标 chip，
+   卡体一律中性表面；bg 统一 8% 透明度公式，不再逐色手调浅底。 */
+const TYPE_META: Record<string, { label: string; color: string }> = {
+  start: { label: '开始', color: '#2E9E77' },
+  end: { label: '结束', color: '#C25B6B' },
+  agent: { label: 'Agent', color: '#5B7FC4' },
+  tool: { label: '工具', color: '#C09234' },
+  gateway: { label: '网关', color: '#8D74D8' },
+  parallel: { label: '并行', color: '#4D9BB5' },
+  human: { label: '人工审批', color: '#CD7D46' },
+  loop: { label: '循环', color: '#9A6FC9' },
 }
 
 function getTypeLabel(type: string): string {
   return TYPE_META[type]?.label ?? type
 }
-function getTypeColor(type: string): string {
-  return TYPE_META[type]?.color ?? '#64748B'
+export function getTypeColor(type: string): string {
+  return TYPE_META[type]?.color ?? '#6B7280'
 }
-function getTypeBg(type: string): string {
-  return TYPE_META[type]?.bg ?? '#F1F5F9'
+export function getTypeBg(type: string): string {
+  return `color-mix(in oklab, ${getTypeColor(type)} 8%, transparent)`
 }
 
 /* ─── next_nodes → xyflow Edges（新路由方式） ─── */
@@ -117,6 +147,7 @@ function getTypeBg(type: string): string {
  */
 export function deriveXyflowEdgesFromNodes(nodes: WorkflowNode[]): Edge[] {
   const edges: Edge[] = []
+  const nodeIds = new Set(nodes.map((n) => n.node_id))
 
   for (const node of nodes) {
     const config = (node.config ?? {}) as Record<string, unknown>
@@ -154,10 +185,21 @@ export function deriveXyflowEdgesFromNodes(nodes: WorkflowNode[]): Edge[] {
           edges.push(makeDerivedEdge(node.node_id, nxt.target, nxt.label ?? '', nxt.condition ?? undefined))
         }
       }
+      // agent 节点额外派生 insufficient_branch（信息不足澄清分支，条件边样式）
+      if (nodeType === 'agent') {
+        const insufficient = config.insufficient_branch as string | undefined
+        if (insufficient) {
+          edges.push({
+            ...makeDerivedEdge(node.node_id, insufficient, '信息不足', 'insufficient'),
+            id: `e-${node.node_id}-${insufficient}-insufficient`,
+          })
+        }
+      }
     }
   }
 
-  return edges
+  // 过滤端点不在当前节点集的边（防悬空边）
+  return edges.filter((e) => nodeIds.has(String(e.source)) && nodeIds.has(String(e.target)))
 }
 
 /** 创建一条推导出的 xyflow Edge */
@@ -177,12 +219,18 @@ function makeDerivedEdge(
     selectable: true,
     deletable: true,
     className: hasCondition ? 'workflow-edge--condition' : undefined,
-    labelStyle: hasCondition ? { fill: '#8B5CF6' } : undefined,
   }
 }
 
 /**
  * 拖线/删线时同步更新 source 节点的 config。
+ *
+ * gateway/parallel 的有效出边只能来自 conditions/branches（派生边也只渲染
+ * 这两处）——拖线转新增条件/分支（默认值与配置面板一致），**不写
+ * next_nodes**：派生边不渲染它们的 next_nodes，写了就是看不见且删不掉的
+ * 幽灵引用，保存后在运行期被 DANGLING_NEXT_TARGET 校验拦下。
+ * remove 时清完 conditions/branches 后 fall through 继续清 next_nodes，
+ * 顺带回收历史版本可能写入的幽灵 next_nodes。
  */
 export function syncEdgeChangesToNodes(
   action: 'add' | 'remove',
@@ -196,23 +244,55 @@ export function syncEdgeChangesToNodes(
     if (n.node_id !== source) return n
     const config = { ...(n.config ?? {}) } as Record<string, unknown>
 
-    if (action === 'remove') {
-      // gateway: 从 conditions 中移除匹配 target 的条目
+    if (action === 'add') {
+      // gateway 拖线 → 新增条件（默认值与 GatewayNodeConfig.addCondition 一致）
       if (n.type === 'gateway') {
-        const conditions = [...((config.conditions as Array<{ target?: string; expression?: string; label?: string }>) ?? [])]
-        config.conditions = conditions.filter((c) => c.target !== target)
-        // 如果删除的是 default_branch 指向的节点，也清除
+        const conditions = [
+          ...((config.conditions as Array<{
+            target?: string
+            expression?: string
+            operator?: string
+            expected?: boolean
+          }>) ?? []),
+        ]
+        if (!conditions.some((c) => c.target === target)) {
+          conditions.push({ expression: '', operator: '==', expected: true, target })
+        }
+        config.conditions = conditions
+        return { ...n, config }
+      }
+      // parallel 拖线 → 新增分支
+      if (n.type === 'parallel') {
+        const branches = [
+          ...((config.branches as Array<{ start_node?: string; label?: string }>) ?? []),
+        ]
+        if (!branches.some((b) => b.start_node === target)) {
+          branches.push({ start_node: target, label: label ?? '' })
+        }
+        config.branches = branches
+        return { ...n, config }
+      }
+    } else {
+      // remove
+      if (n.type === 'gateway' && Array.isArray(config.conditions)) {
+        config.conditions = (config.conditions as Array<{ target?: string }>).filter(
+          (c) => c.target !== target,
+        )
         if (config.default_branch === target) {
           config.default_branch = ''
         }
-        return { ...n, config }
+        // 不 return——若历史版本拖线写入过幽灵 next_nodes，下方一并清掉
       }
-
-      // parallel: 从 branches 中移除匹配 start_node 的分支
-      if (n.type === 'parallel') {
-        const branches = [...((config.branches as Array<{ start_node?: string; label?: string }>) ?? [])]
-        config.branches = branches.filter((b) => b.start_node !== target)
-        return { ...n, config }
+      if (n.type === 'parallel' && Array.isArray(config.branches)) {
+        config.branches = (config.branches as Array<{ start_node?: string }>).filter(
+          (b) => b.start_node !== target,
+        )
+        // 不 return——同上，fall through 清幽灵 next_nodes
+      }
+      // agent: 删除信息不足分支边 → 清空 insufficient_branch（target 可能
+      // 同时在 next_nodes 中，继续走下方 next_nodes 清理）
+      if (n.type === 'agent' && config.insufficient_branch === target) {
+        config.insufficient_branch = null
       }
     }
 

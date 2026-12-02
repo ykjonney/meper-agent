@@ -13,11 +13,13 @@ dependencies = [
     "dingtalk-stream>=0.24.3",
     "docker>=7.1.0",
     "fastapi>=0.136.3",
+    "jieba>=0.42.1",
     "jinja2>=3.1.6",
     "langchain-anthropic>=1.4.4",
     "langchain-core>=1.4.1",
     "langchain-mcp-adapters>=0.2.2",
     "langchain-openai>=1.2.2",
+    "langchain-qdrant>=0.2.0",
     "langgraph>=1.2.4",
     "langgraph-checkpoint-mongodb>=0.4.0",
     "lark-oapi>=1.7.1",
@@ -25,10 +27,39 @@ dependencies = [
     "motor>=3.7.1",
     "pydantic-settings>=2.14.1",
     "pyjwt>=2.13.0",
+    "python-docx>=1.1.0",
     "python-ulid>=3.1.0",
+    "pymupdf>=1.24.0",
     "pyyaml>=6.0.3",
+    "qdrant-client>=1.12.0",
     "redis>=8.0.0",
     "uvicorn[standard]>=0.49.0",
+    "python-pptx>=1.0.2",
+    "openpyxl>=3.1.5",
+    "beautifulsoup4>=4.15.0",
+    # Image/scan PDF processing: Pillow for image handling, RapidOCR for OCR
+    # fallback when no vision model is configured.
+    "pillow>=10.0.0",
+    # RapidOCR pulls onnxruntime, which ships no macOS x86_64 wheel — make it
+    # optional on Intel macOS (KB OCR degrades gracefully; matches feat branch).
+    "rapidocr-onnxruntime>=1.4.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    # Voice module: streaming WS client to Volcano ASR/TTS.
+    "websockets>=13.0",
+    # websockets 15+ honors system SOCKS proxies; this provides its proxy transport.
+    "python-socks>=2.0",
+]
+
+[project.optional-dependencies]
+# Accurate neural VAD for barge-in (voice interrupt detection). NOT installed by
+# default — neither locally nor in the Docker image (`uv sync` without
+# `--extra vad`). silero-vad pulls in torch, whose PyPI Linux wheel bundles the
+# full NVIDIA CUDA 13 runtime (~8GB extracted) — pure dead weight on the
+# GPU-less deploy servers. At runtime app/voice/vad.py falls back to the
+# dependency-free EnergyVAD automatically (try/except, logs a warning).
+# Install explicitly with `uv sync --extra vad` when accurate VAD is needed.
+vad = [
+    # Excluded on Intel macOS (no onnxruntime/torch wheels), same marker as rapidocr.
+    "silero-vad>=5.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
 ]
 
 [dependency-groups]
@@ -77,6 +108,11 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]
+# 三个进程入口必须在所有 import 之前安装 Cython/pydantic 兼容补丁，
+# import 顺序让位于运行时正确性。
+"app/main.py" = ["E402"]
+"app/workers/celery_app.py" = ["E402"]
+"app/cli/__main__.py" = ["E402"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -89,6 +125,8 @@ disable_error_code = ["no-any-return", "misc", "union-attr", "arg-type", "attr-d
 
 [[tool.mypy.overrides]]
 # These modules are imported by the app but lack py.typed markers.
+# torch / silero_vad 是 optional extra（--extra vad），CI/未启用语音的环境
+# 不安装 —— mypy 必须忽略其缺失，否则 type check 失败。
 module = [
     "celery",
     "croniter",
@@ -100,8 +138,11 @@ module = [
     "lark_oapi.ws.client",
     "motor",
     "motor.motor_asyncio",
+    "rapidocr_onnxruntime",
     "redis",
     "redis.asyncio",
+    "silero_vad",
+    "torch",
     "ulid",
     "yaml",
 ]

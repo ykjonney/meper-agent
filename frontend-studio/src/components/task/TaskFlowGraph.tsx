@@ -20,7 +20,7 @@ import { workflowsApi, workflowKeys } from '../../services/workflows-api'
 import type { TaskDetail } from '../../services/tasks-api'
 import { toXyflowNodes, deriveXyflowEdgesFromNodes } from '../../features/workflow-editor/utils/canvas-converters'
 import WorkflowBaseNode from '../../features/workflow-editor/custom-nodes/WorkflowBaseNode'
-import { getNodeExecState, STATE_COLOR, type NodeExecState } from './task-flow-utils'
+import { getNodeExecState, hasTaskRejectSignal, computeSupersededEventIdxs, STATE_COLOR, type NodeExecState } from './task-flow-utils'
 
 /** 只读节点类型注册表（复用 WorkflowBaseNode） */
 const nodeTypes = { workflow: WorkflowBaseNode }
@@ -49,25 +49,49 @@ export function TaskFlowGraph({ task, theme = 'dark', resolveTemplateId }: TaskF
   })
 
   // 推导每个 node_id 的执行状态：扫描 timeline 的 node_* 事件 + checkpoint.paused_at_node
+  // + variables[node_id].decision（存量 reject 事件无 node_id 的兜底）
+  // + 任务级拒绝信号（存量超时事件无 node_id 的兜底）
+  // rewind 废弃的旧轮 node_complete/node_failed 先剔除，否则重跑窗口内
+  // 节点仍显示旧轮的「已完成 / 失败」
   const stateByNode = useMemo(() => {
     const map = new Map<string, NodeExecState>()
-    const eventsByNode = new Map<string, typeof task.timeline>()
-    for (const evt of task.timeline ?? []) {
+    const timeline = task.timeline ?? []
+    const supersededIdxs = computeSupersededEventIdxs(timeline)
+    const eventsByNode = new Map<string, typeof timeline>()
+    timeline.forEach((evt, idx) => {
       const nodeId = typeof evt.data?.node_id === 'string' ? evt.data.node_id : undefined
-      if (!nodeId) continue
+      if (!nodeId || supersededIdxs.has(idx)) return
       if (!eventsByNode.has(nodeId)) eventsByNode.set(nodeId, [])
       eventsByNode.get(nodeId)!.push(evt)
-    }
+    })
     const pausedNode = task.checkpoint?.paused_at_node
+    const taskRejected = hasTaskRejectSignal(timeline)
     for (const [nodeId, evts] of eventsByNode) {
-      map.set(nodeId, getNodeExecState(evts, nodeId === pausedNode))
+      const nodeVars = task.variables?.[nodeId]
+      const decision =
+        nodeVars && typeof nodeVars === 'object' && typeof (nodeVars as { decision?: unknown }).decision === 'string'
+          ? (nodeVars as { decision: string }).decision
+          : undefined
+      map.set(nodeId, getNodeExecState(evts, nodeId === pausedNode, decision, taskRejected))
     }
     return map
-  }, [task.timeline, task.checkpoint])
+  }, [task.timeline, task.checkpoint, task.variables])
 
   const { nodes, edges } = useMemo(() => {
     if (!wf?.nodes) return { nodes: [] as Node[], edges: [] as Edge[] }
-    const baseNodes = toXyflowNodes(wf.nodes)
+    // 循环体成员不在画布渲染（与编辑器 WorkflowCanvas 同规则）：成员是
+    // loop 节点的内部实现，以 loop 卡片内的步骤行（loopSteps）展示。
+    // 直接平铺全量节点会把循环体拆散显示（成员游离在 loop 节点外）。
+    const memberIds = new Set<string>()
+    for (const n of wf.nodes) {
+      if (n.type !== 'loop') continue
+      for (const m of (((n.config as Record<string, unknown>).body as string[] | undefined) ?? [])) {
+        memberIds.add(m)
+      }
+    }
+    const canvasNodes = wf.nodes.filter((n) => !memberIds.has(n.node_id))
+    // allNodes 传全量：loop 卡片的 loopSteps 解析需要被隐藏的体成员。
+    const baseNodes = toXyflowNodes(canvasNodes, undefined, wf.nodes)
     // 叠执行态高亮：用 xyflow node.style 的 border + boxShadow，不改 WorkflowBaseNode
     const decorated = baseNodes.map((n) => {
       const state = stateByNode.get(n.id) ?? 'pending'
@@ -83,13 +107,14 @@ export function TaskFlowGraph({ task, theme = 'dark', resolveTemplateId }: TaskF
         className: isExecuting ? 'task-node--executing' : undefined,
       } as Node
     })
-    const baseEdges = deriveXyflowEdgesFromNodes(wf.nodes)
+    // 边也基于过滤集推导：体成员间的内部边不渲染（成员本就不在画布上）。
+    const baseEdges = deriveXyflowEdgesFromNodes(canvasNodes)
     return { nodes: decorated, edges: baseEdges }
   }, [wf, stateByNode])
 
   if (isLoading) {
     return (
-      <div className="h-[360px] flex items-center justify-center text-[#71717a] text-xs">
+      <div className="h-[360px] flex items-center justify-center text-ink-dim text-xs">
         <Loader2 className="w-4 h-4 animate-spin mr-2" /> 加载流程图…
       </div>
     )
@@ -99,22 +124,22 @@ export function TaskFlowGraph({ task, theme = 'dark', resolveTemplateId }: TaskF
     const unresolved = !templateId
     return (
       <div className={`h-[360px] flex flex-col items-center justify-center text-xs gap-1.5 text-center px-4 ${
-        theme === 'dark' ? 'text-[#71717a]' : 'text-slate-500'
+        theme === 'dark' ? 'text-ink-dim' : 'text-ink-dim'
       }`}>
-        <AlertTriangle className="w-4 h-4 text-amber-400" />
+        <AlertTriangle className="w-4 h-4 text-sig-wait" />
         <span>流程图加载失败</span>
-        <span className="text-[10px]">
+        <span className="text-[11px]">
           {unresolved
             ? '无法解析工作流模板（注册表数据缺失）'
             : `工作流模板 ${templateId} 不存在或已被删除`}
         </span>
-        <span className="text-[10px] text-[#52525b]">请查看下方时间线了解执行进度</span>
+        <span className="text-[11px] text-ink-dim">请查看下方时间线了解执行进度</span>
       </div>
     )
   }
 
   return (
-    <div className="h-[360px] w-full rounded-lg border border-[#27272a] overflow-hidden bg-[#0f0f11] relative">
+    <div className="h-[360px] w-full rounded-lg border border-line overflow-hidden bg-page relative">
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -132,7 +157,7 @@ export function TaskFlowGraph({ task, theme = 'dark', resolveTemplateId }: TaskF
       >
         <Controls
           showInteractive={false}
-          className={`!rounded-lg !border !shadow-sm ${theme === 'dark' ? '!border-[#27272a] !bg-[#18181b]' : '!border-gray-200 !bg-white'}`}
+          className={`!rounded-lg !border !shadow-sm ${theme === 'dark' ? '!border-line !bg-panel' : '!border-gray-200 !bg-white'}`}
         />
         <Background
           variant={BackgroundVariant.Dots}
@@ -143,9 +168,9 @@ export function TaskFlowGraph({ task, theme = 'dark', resolveTemplateId }: TaskF
       </ReactFlow>
 
       {/* 图例：状态 → 颜色 */}
-      <div className="absolute top-2 left-2 z-10 flex flex-wrap gap-x-3 gap-y-1 px-2.5 py-1.5 rounded-md bg-[#18181b]/90 border border-[#27272a] backdrop-blur-sm">
-        {(['executing', 'completed', 'waiting', 'failed', 'pending'] as NodeExecState[]).map((s) => (
-          <span key={s} className="inline-flex items-center gap-1 text-[10px] text-[#a1a1aa]">
+      <div className="absolute top-2 left-2 z-10 flex flex-wrap gap-x-3 gap-y-1 px-2.5 py-1.5 rounded-md bg-panel/90 border border-line backdrop-blur-sm">
+        {(['executing', 'completed', 'waiting', 'failed', 'rejected', 'pending'] as NodeExecState[]).map((s) => (
+          <span key={s} className="inline-flex items-center gap-1 text-[11px] text-ink-dim">
             <span className="w-2 h-2 rounded-full" style={{ backgroundColor: STATE_COLOR[s] }} />
             {LEGEND_LABEL[s]}
           </span>
@@ -160,6 +185,7 @@ const LEGEND_LABEL: Record<NodeExecState, string> = {
   completed: '已完成',
   waiting: '审批中',
   failed: '失败',
+  rejected: '已拒绝',
   pending: '待执行',
 }
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import contextlib
+import pathlib
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -9,7 +11,9 @@ from fastapi import APIRouter, Depends, File, Query, UploadFile
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from app.core.security import get_current_user, require_any_role
+from app.core.config import settings
+from app.core.errors import NotFoundError, ValidationError
+from app.core.security import get_current_user, require_permission
 from app.engine.tool.skill_fs import list_skill_files
 from app.schemas.tool import (
     BuiltinToolResponse,
@@ -54,10 +58,10 @@ def _basetool_to_response(tool: Any, *, configurable: bool = True) -> BuiltinToo
     "/builtin",
     response_model=list[BuiltinToolResponse],
     summary="List built-in tools",
-    responses={403: {"description": "Forbidden — viewer+ role required"}},
+    responses={403: {"description": "Forbidden — tool:read permission required"}},
 )
 async def list_builtin_tools(
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    _: UserResponse = Depends(require_permission("tool:read")),
 ) -> list[BuiltinToolResponse]:
     """Return the built-in tools actually injected at runtime.
 
@@ -67,6 +71,11 @@ async def list_builtin_tools(
     """
     from agent_flow_harness import BUILTIN_TOOLS
 
+    from app.core.config import settings
+    from app.engine.agent.image_tool import IMAGE_TOOL_BY_NAME
+    from app.engine.agent.parse_tool import PARSE_TOOL_BY_NAME
+    from app.engine.agent.recall_tool import RECALL_TOOL_BY_NAME
+    from app.engine.agent.todo_tool import TODO_TOOL_BY_NAME
     from app.engine.harness_integration.context import (
         _CONFIGURABLE_BUILTIN_TOOL_NAMES,
         _INJECTED_BUILTIN_TOOL_NAMES,
@@ -74,7 +83,18 @@ async def list_builtin_tools(
 
     results: list[BuiltinToolResponse] = []
     for name in _INJECTED_BUILTIN_TOOL_NAMES:
-        tool = BUILTIN_TOOLS.get(name)
+        # 与运行时注入保持一致:RUN_CODE_ENABLED=False 时 run_code 不展示。
+        if name == "run_code" and not settings.RUN_CODE_ENABLED:
+            continue
+        # parse_file / view_image / recall_tool_result / todo_write 是 app 层
+        # 工具,harness 注册表取不到,补查找表。
+        tool = (
+            BUILTIN_TOOLS.get(name)
+            or PARSE_TOOL_BY_NAME.get(name)
+            or IMAGE_TOOL_BY_NAME.get(name)
+            or RECALL_TOOL_BY_NAME.get(name)
+            or TODO_TOOL_BY_NAME.get(name)
+        )
         if tool is None:
             continue
         results.append(
@@ -89,10 +109,10 @@ async def list_builtin_tools(
     "/app",
     response_model=list[BuiltinToolResponse],
     summary="List app-level tools (always-on task/workflow tools)",
-    responses={403: {"description": "Forbidden — viewer+ role required"}},
+    responses={403: {"description": "Forbidden — tool:read permission required"}},
 )
 async def list_app_tools(
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    _: UserResponse = Depends(require_permission("tool:read")),
 ) -> list[BuiltinToolResponse]:
     """Return the app-level tools (task/workflow management).
 
@@ -100,40 +120,13 @@ async def list_app_tools(
     configurable (``configurable=false``). They are shown in the tool
     center for discoverability but cannot be toggled off.
     """
+    from app.engine.agent.chart_tool import _CHART_TOOLS
     from app.engine.agent.workflow_executor import _TASK_TOOLS
 
-    return [_basetool_to_response(tool, configurable=False) for tool in _TASK_TOOLS]
-
-
-@router.get(
-    "/prebuilt",
-    response_model=list[dict],
-    summary="List prebuilt tools (platform-registered)",
-    responses={403: {"description": "Forbidden — viewer+ role required"}},
-)
-async def list_prebuilt_tools(
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
-) -> list[dict]:
-    """Return the list of prebuilt tools registered in TOOL_REGISTRY.
-
-    Prebuilt tools are platform-level integrations (Wikipedia, Web Search,
-    etc.) registered at startup via CommunityTool protocol.
-    """
-    from agent_flow_harness import TOOL_REGISTRY
-
-    tools = []
-    for entry in TOOL_REGISTRY.list_community_tools():
-        info: dict[str, Any] = {
-            "name": entry.name,
-            "description": entry.description,
-            "enabled_by_default": entry.enabled_by_default,
-        }
-        try:
-            info["config_schema"] = entry.config_schema.model_json_schema()
-        except Exception:
-            info["config_schema"] = {}
-        tools.append(info)
-    return tools
+    return [
+        _basetool_to_response(tool, configurable=False)
+        for tool in [*_TASK_TOOLS, *_CHART_TOOLS]
+    ]
 
 
 def _doc_to_response(doc: dict) -> ToolResponse:
@@ -163,20 +156,131 @@ def _doc_to_response(doc: dict) -> ToolResponse:
         source=doc.get("source", "markdown"),
         source_file=doc.get("source_file", ""),
         mcp_connection_id=doc.get("mcp_connection_id", ""),
+        user_args_schema=doc.get("user_args_schema", {}),
+        llm_args_schema=doc.get("llm_args_schema", {}),
+        endpoint=doc.get("endpoint", {}),
+        code=doc.get("code", ""),
+        org_user_args=doc.get("org_user_args", {}),
         version=doc.get("version", 1),
         tags=doc.get("tags", []),
+        avatar=doc.get("avatar", ""),
         files=files,
+        created_by=doc.get("created_by", ""),
+        stats=doc.get("stats", {}),
         created_at=doc.get("created_at", ""),
         updated_at=doc.get("updated_at", ""),
     )
 
 
+# 头像上传：MIME/大小校验 + 落盘 + set_avatar（镜像 agents.py 的 upload_avatar）
+_AVATAR_MAX_BYTES = 2 * 1024 * 1024
+_AVATAR_ALLOWED_MIME = {"image/png", "image/jpeg", "image/webp"}
+_TOOL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+@router.post("/{tool_id}/avatar", summary="Upload Skill/Tool avatar image")
+async def upload_tool_avatar(
+    tool_id: str,
+    file: UploadFile = File(...),
+    _: UserResponse = Depends(require_permission("tool:write")),
+) -> dict:
+    # tool 存在性
+    if await ToolService.get_tool(tool_id) is None:
+        raise NotFoundError(code="TOOL_NOT_FOUND", message=f"Tool {tool_id} 不存在")
+    # tool_id 白名单（防路径穿越）
+    if not _TOOL_ID_RE.fullmatch(tool_id):
+        raise ValidationError(code="INVALID_TOOL_ID", message="非法 tool_id")
+    # MIME + 大小
+    mime = (file.content_type or "").lower()
+    if mime not in _AVATAR_ALLOWED_MIME:
+        raise ValidationError(code="AVATAR_TYPE", message="仅支持 PNG / JPEG / WEBP")
+    content = await file.read()
+    if not content:
+        raise ValidationError(code="AVATAR_EMPTY", message="图片内容为空")
+    if len(content) > _AVATAR_MAX_BYTES:
+        raise ValidationError(code="AVATAR_TOO_LARGE", message="图片不超过 2MB")
+    # 落盘（覆盖写，固定 {tool_id}.png；前端已裁剪为 PNG）
+    avatars_dir = pathlib.Path(settings.SKILL_AVATARS_CONTAINER_DIR)
+    avatars_dir.mkdir(parents=True, exist_ok=True)
+    target = (avatars_dir / f"{tool_id}.png").resolve()
+    if avatars_dir.resolve() not in target.parents:
+        raise ValidationError(code="AVATAR_PATH", message="文件路径越界")
+    target.write_bytes(content)
+    # 写回 avatar 引用：URL 带内容 hash 版本戳（?v=xxx）——
+    # 同名覆盖更新时 URL 随内容变化，浏览器缓存自然失效（否则永远显示旧图）。
+    # StaticFiles 忽略 query string，服务端行为不变。
+    import hashlib as _hl
+    content_hash = _hl.sha256(content).hexdigest()[:8]
+    avatar_url = f"/api/v1/skill-avatars/{tool_id}.png?v={content_hash}"
+    await ToolService.set_avatar(tool_id, avatar_url)
+    return {"avatar": avatar_url}
+
+
+@router.delete("/{tool_id}/avatar", summary="Remove Skill/Tool avatar (revert to default logo)")
+async def remove_tool_avatar(
+    tool_id: str,
+    _: UserResponse = Depends(require_permission("tool:write")),
+) -> dict:
+    if await ToolService.get_tool(tool_id) is None:
+        raise NotFoundError(code="TOOL_NOT_FOUND", message=f"Tool {tool_id} 不存在")
+    # 置空 avatar 即回退默认 logo；磁盘文件留着（重传覆盖，删 Tool 时清理）。
+    await ToolService.set_avatar(tool_id, "")
+    return {"avatar": ""}
+
+
+class ToolStatusRequest(BaseModel):
+    status: str = Field(..., description="active | disabled")
+
+
+@router.post(
+    "/{tool_id}/status",
+    response_model=ToolResponse,
+    summary="Enable/disable an official custom tool",
+)
+async def set_tool_status(
+    tool_id: str,
+    body: ToolStatusRequest,
+    _: UserResponse = Depends(require_permission("tool:write")),
+) -> ToolResponse:
+    """启用/停用官方自定义工具（openapi/code）。
+
+    启用校验定义与凭证完整性（openapi 需 endpoint.url、code 需代码、
+    user_args_schema 字段需在 org_user_args 配齐）；停用后 Agent 绑定 /
+    工作流节点 / 组织库统一跳过。
+    """
+    doc = await ToolService.set_tool_status(tool_id, body.status)
+    return _doc_to_response(doc)
+
+
+class ToolOrgArgsRequest(BaseModel):
+    """工具级统一凭证（ToB 治理：admin 配置一次，全使用点共用）。"""
+
+    user_args: dict = Field(default_factory=dict)
+
+
+@router.put(
+    "/{tool_id}/args",
+    response_model=ToolResponse,
+    summary="Configure org-level credentials for an official custom tool",
+)
+async def save_tool_org_args(
+    tool_id: str,
+    body: ToolOrgArgsRequest,
+    admin: UserResponse = Depends(require_permission("tool:write")),
+) -> ToolResponse:
+    """配置官方工具的工具级统一凭证（sensitive 字段 enc: 加密存储）。"""
+    doc = await ToolService.save_org_args(admin.id, tool_id, body.user_args)
+    if doc is None:
+        raise NotFoundError(code="TOOL_NOT_FOUND", message=f"Tool {tool_id} 不存在")
+    return _doc_to_response(doc)
+
+
 class CustomToolCreate(BaseModel):
-    """Request body for creating a custom tool (openapi / code / prebuilt)."""
+    """Request body for creating a custom tool (openapi / code)."""
 
     name: str = Field(..., min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
-    source: str = Field(..., description="openapi | code | prebuilt")
+    source: str = Field(..., description="openapi | code")
     user_args_schema: dict[str, Any] = Field(
         default_factory=dict,
         description="用户参数 schema（Agent 绑定时填入）。sensitive=true 加密。",
@@ -187,29 +291,31 @@ class CustomToolCreate(BaseModel):
     )
     endpoint: dict[str, Any] = Field(default_factory=dict)
     code: str = Field(default="")
-    prebuilt_name: str = Field(default="")
 
 
 @router.post(
     "",
     response_model=ToolResponse,
     status_code=201,
-    summary="Create a custom tool (OpenAPI / Code / Prebuilt)",
+    summary="Create a custom tool (OpenAPI / Code)",
     responses={
-        403: {"description": "Forbidden — developer+ role required"},
+        403: {"description": "Forbidden — tool:write permission required"},
         409: {"description": "Tool name conflict"},
     },
 )
 async def create_custom_tool(
     body: CustomToolCreate,
-    _: UserResponse = Depends(require_any_role("admin", "developer")),
+    user: UserResponse = Depends(require_permission("tool:write")),
 ) -> ToolResponse:
     """Create a custom tool from user configuration (no file upload needed).
 
-    Supports three source types:
+    Supports two source types:
     - ``openapi``: HTTP endpoint with template-based URL/headers
     - ``code``: User-defined Python code executed in sandbox
-    - ``prebuilt``: References a prebuilt tool from the tool registry
+
+    Legacy 入口：旧管理端（frontend/）仍在调用；工具落 tools 表、默认停用。
+    新工具请走 ``POST /user-tools``（组织库统一治理流程：审查→开启），
+    tools 表的 openapi/code 仅保留存量兼容，不再新增。
     """
     doc = await ToolService.create_custom_tool(
         name=body.name,
@@ -219,7 +325,7 @@ async def create_custom_tool(
         llm_args_schema=body.llm_args_schema,
         endpoint=body.endpoint,
         code=body.code,
-        prebuilt_name=body.prebuilt_name,
+        created_by=user.id,
     )
     return ToolResponse(**doc)
 
@@ -229,13 +335,13 @@ async def create_custom_tool(
     response_model=ToolUploadResponse,
     summary="Upload Markdown Skill file(s) or directory",
     responses={
-        403: {"description": "Forbidden — developer+ role required"},
+        403: {"description": "Forbidden — tool:write permission required"},
         413: {"description": "File too large (>1MB) or directory too large (>10MB)"},
     },
 )
 async def upload_tools(
     files: list[UploadFile] = File(..., description="Skill Markdown 文件（支持多文件/文件夹上传）"),
-    _: UserResponse = Depends(require_any_role("admin", "developer")),
+    creator: UserResponse = Depends(require_permission("tool:write")),
 ) -> ToolUploadResponse:
     """Upload one or more Markdown Skill files to register tools. (AC3)
 
@@ -355,7 +461,7 @@ async def upload_tools(
         # Parse directory
         try:
             parsed_dir = parse_skill_directory(valid_files, dir_name)
-            doc = await ToolService.create_tool_from_directory(parsed_dir, dir_name)
+            doc = await ToolService.create_tool_from_directory(parsed_dir, dir_name, created_by=creator.id)
             created.append(_doc_to_response(doc))
             processed_dirs.add(dir_name)
         except SkillParseError as exc:
@@ -406,7 +512,7 @@ async def upload_tools(
             continue
 
         try:
-            doc = await ToolService.create_tool_from_parsed(parsed, source_file=filename)
+            doc = await ToolService.create_tool_from_parsed(parsed, source_file=filename, created_by=creator.id)
             created.append(_doc_to_response(doc))
         except ConflictError:
             errors.append(
@@ -434,7 +540,7 @@ async def upload_tools(
     "",
     response_model=ToolListResponse,
     summary="List tools",
-    responses={403: {"description": "Forbidden — viewer+ role required"}},
+    responses={403: {"description": "Forbidden — tool:read permission required"}},
 )
 async def list_tools(
     page: int = Query(1, ge=1, description="Page number"),
@@ -442,7 +548,7 @@ async def list_tools(
     name: str | None = Query(None, description="Filter by name (substring)"),
     source: str | None = Query(None, description="Filter by source (markdown / mcp / builtin)"),
     mcp_connection_id: str | None = Query(None, description="Filter by MCP connection ID"),
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    _: UserResponse = Depends(require_permission("tool:read")),
 ) -> ToolListResponse:
     """List all tools with pagination and optional filtering. (AC4)"""
     items, total = await ToolService.list_tools(
@@ -464,13 +570,13 @@ async def list_tools(
     response_model=ToolResponse,
     summary="Get tool details",
     responses={
-        403: {"description": "Forbidden — viewer+ role required"},
+        403: {"description": "Forbidden — tool:read permission required"},
         404: {"description": "Tool not found"},
     },
 )
 async def get_tool(
     tool_id: str,
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    _: UserResponse = Depends(require_permission("tool:read")),
 ) -> ToolResponse:
     """Get a Tool by its ID. (AC4)"""
     from app.core.errors import NotFoundError
@@ -490,13 +596,13 @@ async def get_tool(
     response_model=SkillFileTreeResponse,
     summary="Get tool file tree",
     responses={
-        403: {"description": "Forbidden — viewer+ role required"},
+        403: {"description": "Forbidden — tool:read permission required"},
         404: {"description": "Tool not found"},
     },
 )
 async def get_tool_files(
     tool_id: str,
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    _: UserResponse = Depends(require_permission("tool:read")),
 ) -> SkillFileTreeResponse:
     """Get the file tree structure for a directory-based Tool.
 
@@ -531,14 +637,14 @@ async def get_tool_files(
     "/{tool_id}/files/{file_path:path}",
     summary="Get tool file content",
     responses={
-        403: {"description": "Forbidden — viewer+ role required"},
+        403: {"description": "Forbidden — tool:read permission required"},
         404: {"description": "Tool or file not found"},
     },
 )
 async def get_tool_file_content(
     tool_id: str,
     file_path: str,
-    _: UserResponse = Depends(require_any_role("admin", "developer", "operator", "viewer")),
+    _: UserResponse = Depends(require_permission("tool:read")),
 ) -> SkillFileResponse:
     """Get a single file's content from a Tool.
 
@@ -565,7 +671,7 @@ async def get_tool_file_content(
     response_model=SkillFileResponse,
     summary="Update tool file content",
     responses={
-        403: {"description": "Forbidden — developer+ role required"},
+        403: {"description": "Forbidden — tool:write permission required"},
         404: {"description": "Tool or file not found"},
     },
 )
@@ -573,7 +679,7 @@ async def update_tool_file(
     tool_id: str,
     file_path: str,
     body: SkillFileUpdate,
-    _: UserResponse = Depends(require_any_role("admin", "developer")),
+    _: UserResponse = Depends(require_permission("tool:write")),
 ) -> SkillFileResponse:
     """Update a single file's content in a Tool.
 
@@ -601,14 +707,14 @@ async def update_tool_file(
     response_model=ToolResponse,
     summary="Update a tool",
     responses={
-        403: {"description": "Forbidden — developer+ role required"},
+        403: {"description": "Forbidden — tool:write permission required"},
         404: {"description": "Tool not found"},
     },
 )
 async def update_tool(
     tool_id: str,
     body: ToolUpdate,
-    _: UserResponse = Depends(require_any_role("admin", "developer")),
+    _: UserResponse = Depends(require_permission("tool:write")),
 ) -> ToolResponse:
     """Update a Tool's editable fields (tags). Auto-increments version. (AC5)"""
     from app.core.errors import NotFoundError
@@ -631,14 +737,14 @@ async def update_tool(
     status_code=204,
     summary="Delete a tool",
     responses={
-        403: {"description": "Forbidden — developer+ role required"},
+        403: {"description": "Forbidden — tool:write permission required"},
         404: {"description": "Tool not found"},
         409: {"description": "Tool is referenced by one or more Agents"},
     },
 )
 async def delete_tool(
     tool_id: str,
-    _: UserResponse = Depends(require_any_role("admin", "developer")),
+    _: UserResponse = Depends(require_permission("tool:write")),
 ) -> None:
     """Delete a Tool by ID. Checks for Agent references. (AC5)"""
     from app.core.errors import NotFoundError

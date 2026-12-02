@@ -111,7 +111,7 @@ export default function VariableListEditor({
       dataIndex: 'name',
       key: 'name',
       render: (name: unknown) => (
-        <code className="text-xs font-mono text-[#fafafa]">{String(name)}</code>
+        <code className="text-xs font-mono text-ink">{String(name)}</code>
       ),
     },
     {
@@ -119,7 +119,7 @@ export default function VariableListEditor({
       dataIndex: 'label',
       key: 'label',
       render: (label: unknown) => (
-        <span className="text-xs text-slate-300">{String(label)}</span>
+        <span className="text-xs text-ink-faint">{String(label)}</span>
       ),
     },
     {
@@ -128,7 +128,7 @@ export default function VariableListEditor({
       key: 'type',
       render: (type: unknown) => (
         <Tag
-          className="!m-0 !text-[10px] !px-1.5 !py-0"
+          className="!m-0 !text-[11px] !px-1.5 !py-0"
           color={getTypeColor(String(type))}
         >
           {getTypeIcon(String(type))} {getTypeLabel(String(type))}
@@ -146,7 +146,7 @@ export default function VariableListEditor({
               type="text"
               icon={<Pencil size={12} />}
               onClick={() => handleEdit(index)}
-              className="!text-slate-400 !text-xs"
+              className="!text-ink-dim !text-xs"
             />
           </Tooltip>
           <Tooltip title="删除">
@@ -173,7 +173,7 @@ export default function VariableListEditor({
     <div className="space-y-2">
       {/* 头部 */}
       <div className="flex items-center justify-between">
-        <label className="text-xs text-slate-400 font-medium">输出变量</label>
+        <label className="text-xs text-ink-dim font-medium">输出变量</label>
         {!readonly && (
           <Button
             type="dashed"
@@ -196,7 +196,7 @@ export default function VariableListEditor({
           className="!text-xs"
         />
       ) : (
-        <div className="text-[10px] text-[#71717a] text-center py-3 border border-dashed border-[#27272a] rounded">
+        <div className="text-[11px] text-ink-dim text-center py-3 border border-dashed border-line rounded">
           {readonly ? '无可配置的输出变量' : '暂无变量，点击上方按钮添加'}
         </div>
       )}

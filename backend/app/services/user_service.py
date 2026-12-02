@@ -141,13 +141,14 @@ class UserService:
                 details={"field": "email"},
             )
 
-        # Create user document
+        # Create user document — the first CLI-created admin is the super admin
         user = User(
             username=username,
             email=email,
             password_hash=hash_password(password),
             role=UserRole.ADMIN.value,
             status=UserStatus.ACTIVE,
+            is_super_admin=True,
         )
 
         # Build MongoDB document — use _id to match User.alias and index queries
@@ -158,6 +159,7 @@ class UserService:
             "password_hash": user.password_hash,
             "role": user.role,
             "status": user.status.value,
+            "is_super_admin": user.is_super_admin,
             "created_at": user.created_at,
             "updated_at": user.updated_at,
             "last_login_at": user.last_login_at,
@@ -214,6 +216,7 @@ class UserService:
         username: str | None = None,
         role: str | None = None,
         status: str | None = None,
+        search: str | None = None,
     ) -> tuple[list[dict], int]:
         """List users with pagination and optional filtering. (AC1)
 
@@ -223,6 +226,8 @@ class UserService:
             username: Optional username substring filter (case-insensitive).
             role: Optional role filter (string, supports custom roles).
             status: Optional status filter.
+            search: Optional substring filter applied to username OR email
+                (用户管理页搜索框，匹配任一字段).
 
         Returns:
             Tuple of (user_docs, total_count). Password hashes are included
@@ -236,6 +241,9 @@ class UserService:
             filter_query["role"] = role
         if status:
             filter_query["status"] = status
+        if search:
+            rx = {"$regex": re.escape(search), "$options": "i"}
+            filter_query["$or"] = [{"username": rx}, {"email": rx}]
 
         total = await col.count_documents(filter_query)
         cursor = (
@@ -330,11 +338,168 @@ class UserService:
         )
         return doc
 
+    # ------------------------------------------------------------------
+    # Ext user auto-provisioning（client 首绑自动开通，账号密码同应用）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def create_ext_user_with_password(username: str, password: str) -> str:
+        """Create an ext_user account carrying the app credentials.
+
+        client 首绑自动建号用（前端已明确告知并经用户确认）：用户名与
+        密码同当前网站应用，凭这套账密即能关联/登录平台（ext_user 无
+        管理端权限）。密码不校验强度——来源是外部应用账号，规则不受
+        平台控制；email 合成（模型必填 + 唯一索引）。
+
+        Raises:
+            ValidationError: 用户名已被占用（调用方先查过；此为并发
+                首绑的兜底，提示重试即可）。
+        """
+        user = User(
+            username=username,
+            email=f"{username}@ext.local",
+            password_hash=hash_password(password),
+            role=UserRole.EXT_USER.value,
+            status=UserStatus.ACTIVE,
+        )
+        doc = {
+            "_id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "password_hash": user.password_hash,
+            "role": user.role,
+            "status": user.status.value,
+            "created_at": user.created_at,
+            "updated_at": user.updated_at,
+            "last_login_at": user.last_login_at,
+        }
+        try:
+            await UserService._collection().insert_one(doc)
+        except Exception as exc:
+            from pymongo.errors import DuplicateKeyError
+
+            if isinstance(exc, DuplicateKeyError):
+                raise ValidationError(
+                    code="USER_CREATE_CONFLICT",
+                    message="用户名已被占用，请重试",
+                ) from exc
+            raise ValidationError(
+                code="USER_CREATE_FAILED",
+                message="用户创建失败，请稍后重试",
+            ) from exc
+
+        logger.info(
+            "ext_platform_user_auto_created",
+            user_id=user.id,
+            username=username,
+        )
+        return user.id
+
+    # ------------------------------------------------------------------
+    # Super-admin guards（防"管理员互锁/互删"事故）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _guard_admin_target(
+        target_doc: dict,
+        acting_user_id: str,
+        acting_is_super_admin: bool,
+        *,
+        promoting_to_admin: bool = False,
+    ) -> None:
+        """管理写操作的超管守卫。
+
+        规则：
+        - 目标是其他管理员（含超管）且操作者非超管 → 拒绝（锁定/删除/改角色/重置密码）；
+        - 把任何用户提升为 admin 而操作者非超管 → 拒绝；
+        - 对自己的操作维持既有保护（SELF_DEMOTE / LAST_ADMIN）。
+        """
+        from app.core.errors import ForbiddenError
+
+        if acting_is_super_admin:
+            return
+        target_is_other_admin = (
+            target_doc.get("role") == UserRole.ADMIN.value
+            and target_doc.get("_id") != acting_user_id
+        )
+        if target_is_other_admin or promoting_to_admin:
+            raise ForbiddenError(
+                code="SUPER_ADMIN_REQUIRED",
+                message="仅超级管理员可对管理员账户执行该操作",
+            )
+
+    @staticmethod
+    async def _guard_last_super_admin(
+        target_doc: dict,
+        updates: dict | None = None,
+        *,
+        is_delete: bool = False,
+    ) -> None:
+        """最后一个超级管理员不可被降级/禁用/删除（防止把系统锁死在门外）。"""
+        if not target_doc.get("is_super_admin"):
+            return
+        demoting = updates is not None and updates.get("role") not in (None, UserRole.ADMIN.value)
+        disabling = updates is not None and updates.get("status") == UserStatus.DISABLED.value
+        if not (is_delete or demoting or disabling):
+            return
+        count = await UserService._collection().count_documents({"is_super_admin": True})
+        if count <= 1:
+            raise ValidationError(
+                code="LAST_SUPER_ADMIN_PROTECTED",
+                message="不能降级、禁用或删除最后一位超级管理员",
+            )
+
+    @staticmethod
+    async def ensure_super_admin_backfill() -> None:
+        """若环境中还没有任何超级管理员，把创建最早的 admin 提升为超管。
+
+        幂等：已有超管时直接返回。为已有部署补上"初始管理员即超管"的语义。
+        """
+        col = UserService._collection()
+        if await col.count_documents({"is_super_admin": True}) > 0:
+            return
+        earliest = await col.find_one(
+            {"role": UserRole.ADMIN.value},
+            sort=[("created_at", 1)],
+        )
+        if earliest is None:
+            return
+        await col.update_one({"_id": earliest["_id"]}, {"$set": {"is_super_admin": True}})
+        logger.info(
+            "super_admin_backfilled",
+            user_id=earliest["_id"],
+            username=earliest.get("username"),
+        )
+
+    @staticmethod
+    async def promote_super_admin(username: str) -> dict:
+        """将一个管理员提升为超级管理员（CLI：promote-super-admin）。"""
+        from app.core.errors import NotFoundError
+
+        doc = await UserService.get_user_by_username(username)
+        if doc is None:
+            raise NotFoundError(
+                code="USER_NOT_FOUND",
+                message=f"用户 {username} 不存在",
+            )
+        if doc.get("role") != UserRole.ADMIN.value:
+            raise ValidationError(
+                code="SUPER_ADMIN_PROMOTE_TARGET",
+                message="仅管理员角色可被提升为超级管理员",
+            )
+        await UserService._collection().update_one(
+            {"_id": doc["_id"]}, {"$set": {"is_super_admin": True}}
+        )
+        logger.info("super_admin_promoted", user_id=doc["_id"], username=username)
+        updated = await UserService.get_user_by_id(doc["_id"])
+        return updated or doc
+
     @staticmethod
     async def update_user(
         user_id: str,
         updates: dict,
         current_user_id: str,
+        acting_is_super_admin: bool = False,
     ) -> dict | None:
         """Partially update a user's role and/or status. (AC3)
 
@@ -342,12 +507,14 @@ class UserService:
             user_id: Target user's ID.
             updates: Dict with optional keys "role" and/or "status".
             current_user_id: The admin performing the update.
+            acting_is_super_admin: Whether the acting admin is a super admin.
 
         Returns:
             Updated user document, or None if not found.
 
         Raises:
             ValidationError: If business rules are violated.
+            ForbiddenError: If a non-super-admin targets another admin or promotes to admin.
         """
         col = UserService._collection()
 
@@ -355,6 +522,20 @@ class UserService:
         target_doc = await UserService.get_user_by_id(user_id)
         if target_doc is None:
             return None
+
+        # Super-admin guard: non-super admins cannot touch other admins,
+        # nor promote anyone to admin.
+        UserService._guard_admin_target(
+            target_doc,
+            current_user_id,
+            acting_is_super_admin,
+            promoting_to_admin=(
+                updates.get("role") == UserRole.ADMIN.value
+                and target_doc.get("role") != UserRole.ADMIN.value
+            ),
+        )
+        # Never demote/disable the last super admin.
+        await UserService._guard_last_super_admin(target_doc, updates)
 
         # Business rule: permission suicide protection
         if user_id == current_user_id and "role" in updates:
@@ -411,18 +592,24 @@ class UserService:
         return updated
 
     @staticmethod
-    async def delete_user(user_id: str, current_user_id: str) -> bool:
+    async def delete_user(
+        user_id: str,
+        current_user_id: str,
+        acting_is_super_admin: bool = False,
+    ) -> bool:
         """Delete a user. (AC4)
 
         Args:
             user_id: Target user's ID.
             current_user_id: The admin performing the delete.
+            acting_is_super_admin: Whether the acting admin is a super admin.
 
         Returns:
             True if deleted, False if not found.
 
         Raises:
-            ValidationError: If trying to delete self or last admin.
+            ValidationError: If trying to delete self, last admin, or last super admin.
+            ForbiddenError: If a non-super-admin deletes another admin.
         """
         # Cannot delete self
         if user_id == current_user_id:
@@ -437,6 +624,11 @@ class UserService:
         target_doc = await UserService.get_user_by_id(user_id)
         if target_doc is None:
             return False
+
+        # Super-admin guard: non-super admins cannot delete other admins.
+        UserService._guard_admin_target(target_doc, current_user_id, acting_is_super_admin)
+        # Never delete the last super admin.
+        await UserService._guard_last_super_admin(target_doc, is_delete=True)
 
         if target_doc.get("role") == UserRole.ADMIN.value:
             admin_count = await col.count_documents(
@@ -536,7 +728,31 @@ class UserService:
             except Exception as exc:
                 logger.warning("user_credentials_cleanup_partial", user_id=user_id, error=str(exc))
 
-            # 9. Workspace 物理目录（最后删，确保前面的文件操作已完成）
+            # 9. 外部身份映射 + MCP 凭证绑定 + session 缓存
+            # 不清理会留孤儿映射：ext 鉴权按 external_identities 反查
+            # platform_user_id，用户已删仍放行（client 端继续可用）。
+            try:
+                from app.services.user_mcp_credential_service import (
+                    clear_user_session_cache,
+                )
+
+                ext_id_count = await db["external_identities"].delete_many(
+                    {"platform_user_id": user_id}
+                )
+                await db["user_mcp_credentials"].delete_many(
+                    {"platform_user_id": user_id}
+                )
+                await clear_user_session_cache(user_id)
+                if ext_id_count:
+                    logger.info(
+                        "user_external_identities_deleted",
+                        user_id=user_id,
+                        count=ext_id_count,
+                    )
+            except Exception as exc:
+                logger.warning("user_external_identity_cleanup_partial", user_id=user_id, error=str(exc))
+
+            # 10. Workspace 物理目录（最后删，确保前面的文件操作已完成）
             try:
                 from app.engine.tool.workspace import WorkspaceManager
 
@@ -555,24 +771,33 @@ class UserService:
     async def reset_password(
         user_id: str,
         new_password: str,
+        current_user_id: str = "",
+        acting_is_super_admin: bool = False,
     ) -> bool:
         """Reset a user's password. (AC5)
 
         Args:
             user_id: Target user's ID.
             new_password: New plaintext password (strength-validated here).
+            current_user_id: The admin performing the reset (guard context).
+            acting_is_super_admin: Whether the acting admin is a super admin.
 
         Returns:
             True if password was reset, False if user not found.
 
         Raises:
             ValidationError: If password is weak.
+            ForbiddenError: If a non-super-admin resets another admin's password.
         """
         validate_password_strength(new_password)
 
         target_doc = await UserService.get_user_by_id(user_id)
         if target_doc is None:
             return False
+
+        # Super-admin guard: a regular admin resetting a super admin's (or any
+        # other admin's) password would effectively take over that account.
+        UserService._guard_admin_target(target_doc, current_user_id, acting_is_super_admin)
 
         from app.models.base import utc_now
 

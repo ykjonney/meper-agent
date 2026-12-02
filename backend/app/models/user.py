@@ -7,7 +7,7 @@ from app.models.base import generate_id, utc_now
 
 
 class UserRole(StrEnum):
-    """System role enum — the 4 built-in roles.
+    """System role enum — the built-in roles.
 
     The `role` field on User accepts any string to support custom roles,
     but these enum values are reserved for system roles.
@@ -17,6 +17,8 @@ class UserRole(StrEnum):
     DEVELOPER = "developer"
     OPERATOR = "operator"
     VIEWER = "viewer"
+    # 外部终端用户：client 自助授权时自动开通的账号专用（无任何管理端权限）
+    EXT_USER = "ext_user"
 
 
 class UserStatus(StrEnum):
@@ -42,6 +44,9 @@ class User(BaseModel):
     password_hash: str = Field(..., exclude=True)  # Never serialize
     role: str = Field(default=UserRole.VIEWER.value)
     status: UserStatus = Field(default=UserStatus.ACTIVE)
+    # 超级管理员：初始 create-admin 的账户自动获得；普通管理员不可对
+    # 其他管理员执行管理写操作（锁定/删除/改角色/重置密码），仅超管可以。
+    is_super_admin: bool = Field(default=False)
     created_at: str = Field(default_factory=lambda: utc_now().isoformat())
     updated_at: str = Field(default_factory=lambda: utc_now().isoformat())
     last_login_at: str | None = Field(default=None)

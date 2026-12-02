@@ -19,6 +19,7 @@ Event mapping (see Story v0.1-3 §1):
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -34,6 +35,7 @@ from .app_event import (
     ToolCallStartEvent,
     ToolResultEvent,
 )
+from .content import extract_answer_text, extract_thinking_text
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -48,6 +50,35 @@ OnEventCallback = "Callable[[AppEvent], Awaitable[None]]"
 _LLM_ERROR_KINDS = ("on_llm_error", "on_chat_model_error")
 _TOOL_ERROR_KINDS = ("on_tool_error",)
 
+# 抑制 tag：带这些 tag 的事件不属于主对话链路，不得进入 SSE / timeline——
+# - "llm_summary"：压缩摘要的 LLM 调用（llm_summary.run_summary 已同时传
+#   callbacks=[] 隔离，此处是第二道防线）；
+# - "subagent"：delegate_to_subagent 嵌套子图（其 LLM/工具事件冒泡进来会成为
+#   游离 text/thinking 与无法配对的 tool_result）。
+_SUPPRESSED_EVENT_TAGS = frozenset({"llm_summary", "subagent"})
+
+# run_id → tool_call_id 映射（on_tool_start 时记录，on_tool_error 时查回）。
+# 每次 stream 开始时清空（见函数体开头的 _run_id_to_tool_call_id.clear()）。
+_run_id_to_tool_call_id: dict[str, str] = {}
+# run_id → monotonic 起始时间（on_tool_start 记录，on_tool_end/error 取出算
+# per-tool 耗时 → ToolResultEvent.duration_ms → 过程卡步骤行「执行命令 0.4s」）。
+_tool_timings: dict[str, float] = {}
+# 待完成的 tool_call 列表（on_chat_model_end 时记录，on_tool_end 时移除）。
+# on_tool_error 时按工具名取最近的一个作为 fallback。
+_pending_tool_calls: list[dict[str, str]] = []
+# 已发出 ToolResultEvent 的 tool_call_id（防 on_tool_error + on_tool_end 重复发）
+_sent_tool_results: set[str] = set()
+
+
+def _tool_duration_ms(event: dict) -> int:
+    """按 run_id 取 on_tool_start 记录的起始时间，算 per-tool 耗时 ms。
+    无记录（旧数据/异常路径）返回 0，前端不显示耗时。"""
+    rid = event.get("run_id") or ""
+    t0 = _tool_timings.pop(rid, None)
+    if t0 is None:
+        return 0
+    return max(0, int((time.monotonic() - t0) * 1000))
+
 
 def _extract_interrupt(error: Any) -> dict[str, Any] | None:
     """Check if *error* is a GraphInterrupt carrying an interrupt payload.
@@ -60,6 +91,8 @@ def _extract_interrupt(error: Any) -> dict[str, Any] | None:
     Recognised payloads (identified by their ``type`` field):
     - ``ask_clarification`` (no explicit type, carries ``question``)
     - ``workflow_confirmation`` (``confirm_workflow`` tool)
+    - ``app_authorization`` (``request_app_authorization`` tool)
+    - ``plan`` (``propose_plan`` tool — 计划审批卡)
     """
     # GraphInterrupt stores interrupts tuple in args[0]
     raw = None
@@ -76,8 +109,14 @@ def _extract_interrupt(error: Any) -> dict[str, Any] | None:
         if not isinstance(value, dict):
             continue
         # ask_clarification carries "question"; confirm_workflow carries
-        # type="workflow_confirmation". Accept either.
-        if "question" in value or value.get("type") == "workflow_confirmation":
+        # type="workflow_confirmation"; request_app_authorization carries
+        # type="app_authorization"; propose_plan carries type="plan".
+        if (
+            "question" in value
+            or value.get("type") == "workflow_confirmation"
+            or value.get("type") == "app_authorization"
+            or value.get("type") == "plan"
+        ):
             return value
     return None
 
@@ -86,9 +125,10 @@ def _build_interrupt_event(payload: dict[str, Any], *, interrupt_id: str = "") -
     """Build an :class:`InterruptEvent` from a raw interrupt ``payload``.
 
     Dispatches on ``payload["type"]``: ``workflow_confirmation`` (from
-    ``confirm_workflow``) fills the workflow fields; anything else is
-    treated as an ``ask_clarification`` payload and fills the question/
-    options/fields fields.
+    ``confirm_workflow``) fills the workflow fields; ``app_authorization``
+    (from ``request_app_authorization``) fills the app fields; anything
+    else is treated as an ``ask_clarification`` payload and fills the
+    question/options/fields fields.
     """
     if payload.get("type") == "workflow_confirmation":
         return InterruptEvent(
@@ -96,6 +136,20 @@ def _build_interrupt_event(payload: dict[str, Any], *, interrupt_id: str = "") -
             workflow_name=payload.get("workflow_name", ""),
             workflow_description=payload.get("workflow_description", ""),
             input_preview=payload.get("input_preview"),
+            interrupt_id=interrupt_id,
+        )
+    if payload.get("type") == "app_authorization":
+        return InterruptEvent(
+            kind="app_authorization",
+            app_id=payload.get("app_id", ""),
+            app_name=payload.get("app_name", ""),
+            reason=payload.get("reason", ""),
+            interrupt_id=interrupt_id,
+        )
+    if payload.get("type") == "plan":
+        return InterruptEvent(
+            kind="plan",
+            plan=str(payload.get("plan", "")),
             interrupt_id=interrupt_id,
         )
     return InterruptEvent(
@@ -126,22 +180,30 @@ async def stream_events_to_app_events(
             returns reasoning content.
     """
     accumulator = _StreamingAccumulator(enable_thinking=enable_thinking)
+    _run_id_to_tool_call_id.clear()
+    _tool_timings.clear()
+    _pending_tool_calls.clear()
+    _sent_tool_results.clear()
 
     async for event in astream_iter:
         kind = event.get("event")
         data = event.get("data") or {}
+
+        # 非主链事件（后台摘要 / 子代理嵌套图）直接丢弃，不翻译不外发。
+        if _SUPPRESSED_EVENT_TAGS.intersection(event.get("tags") or ()):
+            continue
 
         if kind == "on_chat_model_stream":
             chunk = data.get("chunk")
             if chunk is None:
                 continue
 
-            text = _extract_text_content(chunk)
+            text = extract_answer_text(getattr(chunk, "content", None))
             if text:
                 await on_event(TextDeltaEvent(content=text))
 
             if enable_thinking:
-                thinking = _extract_thinking_content(chunk)
+                thinking = extract_thinking_text(chunk)
                 if thinking:
                     await on_event(ThinkingDeltaEvent(content=thinking))
 
@@ -159,60 +221,100 @@ async def stream_events_to_app_events(
             output = data.get("output")
             if output is not None:
                 if enable_thinking:
-                    reasoning = _extract_thinking_content(output)
+                    reasoning = extract_thinking_text(output)
                     if reasoning:
                         await on_event(ThinkingEvent(content=reasoning))
-                content = _extract_text_content(output)
+                # 最终回答判定：本次 LLM 响应无 tool_calls → agent loop 的
+                # 条件边路由 END，该文本即最终回答（final 标记供前端精确
+                # 收起过程卡，免启发式猜测）。tool_calls 的响应文本是
+                # 工具前的过渡说明，final=False。
+                has_tool_calls = bool(_iter_tool_calls(output))
+                content = extract_answer_text(getattr(output, "content", None))
                 if content:
-                    await on_event(TextEvent(content=content))
+                    await on_event(TextEvent(content=content, final=not has_tool_calls))
                 # 直接发出所有 tool_call 事件（不再缓冲到 on_tool_start）。
                 # on_chat_model_end 是 tool_call 的唯一来源，保证每个工具调用
                 # 只发出一次。LangGraph 的 astream_events(v2) 会在多个嵌套层级
                 # 冒泡 on_tool_start 事件，如果从 on_tool_start 发 tool_call 就会
                 # 产生重复。
                 for tc in _iter_tool_calls(output):
+                    tc_id = tc.get("id", "")
+                    tc_name = tc.get("name", "")
+                    if tc_id:
+                        _pending_tool_calls.append({"id": tc_id, "name": tc_name})
                     await on_event(
                         ToolCallEvent(
-                            tool_name=tc.get("name", ""),
+                            tool_name=tc_name,
                             args=tc.get("args") or {},
-                            id=tc.get("id", ""),
+                            id=tc_id,
                         )
                     )
             accumulator.reset()
 
         elif kind == "on_tool_start":
-            # 不发任何事件。tool_call 已在 on_chat_model_end 中发出（创建了
-            # 'running' 状态的条目），tool_result 在 on_tool_end 中发出。
-            # LangGraph 的 astream_events(v2) 会在多个嵌套层级冒泡 on_tool_start，
-            # 如果在此发事件就会产生重复条目。
-            pass
+            # 不发事件。tool_call 已在 on_chat_model_end 中发出（含 id），
+            # 并记录到 _pending_tool_calls。on_tool_error 时按工具名从那里查回。
+            # 记录起始时间——per-tool 耗时（步骤行右侧 mono 数字）。
+            rid = event.get("run_id") or ""
+            if rid:
+                _tool_timings[rid] = time.monotonic()
 
         elif kind == "on_tool_end":
             output = data.get("output")
             tool_name = event.get("name") or "unknown"
             # Extract content: ToolMessage may stringify with metadata if we
-            # naively str() it; use .content when available.
+            # naively str() it; use .content when available. 多模态 list
+            # content（view_image 的图片块）只取 text 块——base64 绝不能
+            # 推给前端 SSE / 落 timeline。
             if output is None:
                 content = ""
             elif hasattr(output, "content"):
-                content = str(output.content)
+                content = _tool_output_text(output.content)
             else:
                 content = str(output)
             # 检查 ToolMessage 的 status：tool_wrapper 把 ToolException 转成
             # status="error" 的 ToolMessage 回传 LLM。这里同步透传给前端，
             # 让前端能结构化区分工具成功/失败，不再靠正则嗅探文本。
             status = "error" if getattr(output, "status", None) == "error" else "success"
-            await on_event(
-                ToolResultEvent(
+            tcid = getattr(output, "tool_call_id", "")
+            # 去重：on_tool_error 可能已经发过这个 tool_call_id 的 result
+            if tcid and tcid in _sent_tool_results:
+                logger.debug("on_tool_end_skipped_duplicate", tool_call_id=tcid)
+            else:
+                if tcid:
+                    _sent_tool_results.add(tcid)
+                logger.info(
+                    "on_tool_end_emit",
                     tool_name=tool_name,
-                    content=content,
                     status=status,
+                    tool_call_id=tcid,
+                    output_type=type(output).__name__,
                 )
-            )
+                await on_event(
+                    ToolResultEvent(
+                        tool_name=tool_name,
+                        content=content,
+                        status=status,
+                        tool_call_id=tcid,
+                        duration_ms=_tool_duration_ms(event),
+                    )
+                )
+            # 正常完成的工具从 pending 列表移除
+            tcid = getattr(output, "tool_call_id", "")
+            if tcid:
+                _pending_tool_calls[:] = [
+                    tc for tc in _pending_tool_calls if tc.get("id") != tcid
+                ]
 
         elif kind in _LLM_ERROR_KINDS:
+            from app.utils.llm_errors import classify_llm_error
+
             await on_event(
-                ErrorEvent(message=_error_message(data), source="llm")
+                ErrorEvent(
+                    message=_error_message(data),
+                    source="llm",
+                    code=classify_llm_error(_error_message(data)).value,
+                )
             )
 
         elif kind in _TOOL_ERROR_KINDS:
@@ -227,9 +329,45 @@ async def stream_events_to_app_events(
             if interrupt_payload is not None:
                 await on_event(_build_interrupt_event(interrupt_payload))
             else:
-                await on_event(
-                    ErrorEvent(message=_error_message(data), source="tool")
+                tool_name = event.get("name") or ""
+                # 查 tool_call_id：优先用 run_id 映射，fallback 用工具名从 pending 列表找
+                rid = str(event.get("run_id", "") or "")
+                tool_call_id = _run_id_to_tool_call_id.get(rid, "")
+                if not tool_call_id and tool_name:
+                    # fallback：从 pending tool_calls 里按名字找最近的
+                    for tc in reversed(_pending_tool_calls):
+                        if tc.get("name") == tool_name and tc.get("id"):
+                            tool_call_id = tc["id"]
+                            break
+                logger.info(
+                    "on_tool_error_resolved",
+                    tool_name=tool_name,
+                    run_id=rid,
+                    tool_call_id=tool_call_id,
                 )
+                if tool_call_id:
+                    # 去重：如果 on_tool_end 已经发过这个 id 的 result，跳过
+                    if tool_call_id in _sent_tool_results:
+                        logger.debug("on_tool_error_skipped_duplicate", tool_call_id=tool_call_id)
+                    else:
+                        _sent_tool_results.add(tool_call_id)
+                        # 移除已处理的 pending
+                        _pending_tool_calls[:] = [
+                            tc for tc in _pending_tool_calls if tc.get("id") != tool_call_id
+                        ]
+                        await on_event(
+                            ToolResultEvent(
+                                tool_name=tool_name,
+                                content=_error_message(data),
+                                status="error",
+                                tool_call_id=tool_call_id,
+                                duration_ms=_tool_duration_ms(event),
+                            )
+                        )
+                else:
+                    await on_event(
+                        ErrorEvent(message=_error_message(data), source="tool")
+                    )
 
         elif kind == "on_chain_end":
             # Detect graph-level interrupt (ask_clarification /
@@ -265,13 +403,13 @@ async def _emit_model_end(
 
     # 1. Complete thinking (only when enabled).
     if enable_thinking:
-        reasoning = _extract_thinking_content(output)
+        reasoning = extract_thinking_text(output)
         if reasoning:
             await on_event(ThinkingEvent(content=reasoning))
 
     # 2. Text — emitted whenever there is content, including the
     #    "intermediate text persisted" case (content + tool_calls together).
-    content = _extract_text_content(output)
+    content = extract_answer_text(getattr(output, "content", None))
     if content:
         await on_event(TextEvent(content=content))
 
@@ -355,59 +493,9 @@ class _StreamingAccumulator:
 
 
 # ---------------------------------------------------------------------------
-# Content extraction helpers (str / list-of-blocks tolerant)
+# Content extraction helpers — 迁移至 content.py（str / 块列表 / GLM quirk
+# 单块 dict 统一容忍），此处仅保留 tool_calls 提取。
 # ---------------------------------------------------------------------------
-
-
-def _extract_text_content(message: Any) -> str:
-    """Pull the answer text delta from a chunk / message.
-
-    Handles plain-string ``content`` and list-of-blocks ``content``
-    (``[{"type": "text", "text": "..."}, ...]``).
-    """
-    content = getattr(message, "content", None)
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, dict):
-                if block.get("type") == "text":
-                    parts.append(block.get("text") or "")
-            elif isinstance(block, str):
-                parts.append(block)
-        return "".join(parts)
-    return ""
-
-
-def _extract_thinking_content(message: Any) -> str:
-    """Pull reasoning text from a chunk / message.
-
-    Looks first at ``additional_kwargs.reasoning_content`` (OpenAI-style),
-    then falls back to ``reasoning_content`` attribute, then to
-    ``type="thinking"`` blocks in ``content`` (Anthropic-style).
-    """
-    additional = getattr(message, "additional_kwargs", None) or {}
-    reasoning = additional.get("reasoning_content")
-    if isinstance(reasoning, str) and reasoning:
-        return reasoning
-
-    direct = getattr(message, "reasoning_content", None)
-    if isinstance(direct, str) and direct:
-        return direct
-
-    content = getattr(message, "content", None)
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "thinking":
-                parts.append(block.get("thinking") or "")
-        joined = "".join(parts)
-        if joined:
-            return joined
-    return ""
 
 
 def _iter_tool_calls(message: Any) -> list[dict[str, Any]]:
@@ -419,12 +507,25 @@ def _iter_tool_calls(message: Any) -> list[dict[str, Any]]:
 
 
 def _error_message(data: dict[str, Any]) -> str:
+    from app.utils.llm_errors import translate_llm_error
+
     err = data.get("error")
-    if isinstance(err, BaseException):
-        return str(err)
-    if err is not None:
-        return str(err)
-    return "unknown error"
+    raw = str(err) if err is not None else "unknown error"
+    # 事件路径的 LLM 错误同样过转译（异常路径在 _emit_stream_error 处理）。
+    return translate_llm_error(raw)
+
+
+def _tool_output_text(content: object) -> str:
+    """工具输出 → 前端可展示文本。多模态 list content 只拼接 text 块，
+    空（纯图片结果）时给占位说明。"""
+    if not isinstance(content, list):
+        return str(content)
+    texts = [
+        str(b.get("text", "")) for b in content
+        if isinstance(b, dict) and b.get("type") == "text"
+    ]
+    joined = "\n".join(t for t in texts if t)
+    return joined or "[图片已载入]"
 
 
 __all__ = ["OnEventCallback", "stream_events_to_app_events"]

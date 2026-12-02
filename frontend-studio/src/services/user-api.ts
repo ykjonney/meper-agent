@@ -13,6 +13,7 @@ export interface User {
   updated_at: string
   last_login_at: string | null
   permissions: string[]
+  is_super_admin?: boolean
 }
 
 export interface UserListResponse {
@@ -45,6 +46,8 @@ export const userApi = {
     username?: string
     role?: string
     status?: string
+    /** 用户名/邮箱联合子串搜索（后端 $or 匹配） */
+    search?: string
   }) => apiClient.get<UserListResponse>('/api/v1/users', { params }),
 
   create: (data: CreateUserPayload) =>

@@ -11,11 +11,13 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from app.engine.harness_integration.adapters.content import (
+    extract_answer_text,
+    extract_thinking_text,
+)
 from app.engine.harness_integration.adapters.stream_events import (
     _build_interrupt_event,
     _extract_interrupt,
-    _extract_text_content,
-    _extract_thinking_content,
     _StreamingAccumulator,
     stream_events_to_app_events,
 )
@@ -162,7 +164,25 @@ async def test_tool_result_from_tool_end():
     """on_tool_end → tool_result event."""
     events = [{"event": "on_tool_end", "name": "write", "data": {"output": _ToolMessage(content="done")}}]
     emitted = await _run(events)
-    assert {"type": "tool_result", "tool_name": "write", "content": "done", "status": "success"} in emitted
+    assert {"type": "tool_result", "tool_name": "write", "content": "done",
+            "status": "success", "tool_call_id": ""} in emitted
+
+
+@pytest.mark.asyncio
+async def test_tool_result_multimodal_content_never_leaks_base64():
+    """view_image 的多模态 ToolMessage:只提取 text 块,base64 绝不进 SSE。"""
+    blocks = [
+        {"type": "text", "text": '[IMAGE file_id="f1" name="a.png"]'},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDREVG"}},
+    ]
+    events = [{
+        "event": "on_tool_end", "name": "view_image",
+        "data": {"output": _ToolMessage(content=blocks)},
+    }]
+    emitted = await _run(events)
+    result = next(e for e in emitted if e.get("type") == "tool_result")
+    assert result["content"] == '[IMAGE file_id="f1" name="a.png"]'
+    assert "QUJDREVG" not in result["content"]
 
 
 async def _collect_tool_end_events(tool_message: ToolMessage) -> list[Any]:
@@ -255,6 +275,57 @@ async def test_full_conversation_sequence():
     # Check tool_result content
     result = next(e for e in emitted if e["type"] == "tool_result")
     assert result["content"] == "file content"
+
+
+# ---------------------------------------------------------------------------
+# Suppressed tags (后台摘要 / 子代理嵌套事件不进 SSE)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_suppressed_tag_llm_summary_drops_text_event():
+    """带 llm_summary tag 的 on_chat_model_end（后台压缩摘要 LLM）不外发。
+
+    回归：摘要任务经 create_task 拷贝 contextvar 冒泡进 astream_events，
+    游离 text 事件会干扰前端轮内定位（最终回答错位到对话中间）。
+    """
+    events = [{
+        "event": "on_chat_model_end",
+        "tags": ["llm_summary"],
+        "data": {"output": _AIMessage(content="1. 用户的核心意图与需求：……")},
+    }]
+    emitted = await _run(events)
+    assert emitted == []
+
+
+@pytest.mark.asyncio
+async def test_suppressed_tag_subagent_drops_nested_llm_and_tool_events():
+    """带 subagent tag 的 delegate 嵌套子图事件（LLM 文本/思考/工具）不外发。"""
+    output = _AIMessage(
+        content="子代理回答",
+        additional_kwargs={"reasoning_content": "子代理思考"},
+    )
+    events = [
+        {"event": "on_chat_model_end", "tags": ["subagent"], "data": {"output": output}},
+        {"event": "on_chat_model_stream", "tags": ["subagent"],
+         "data": {"chunk": _Chunk(content="子代理增量")}},
+        {"event": "on_tool_end", "tags": ["subagent"], "name": "kb_search",
+         "data": {"output": _ToolMessage(content="子代理工具结果")}},
+    ]
+    emitted = await _run(events, enable_thinking=True)
+    assert emitted == []
+
+
+@pytest.mark.asyncio
+async def test_unrelated_tags_still_emitted():
+    """非抑制 tag（或无 tag）的主链事件不受过滤影响。"""
+    events = [
+        {"event": "on_chat_model_end", "tags": ["main"], "data": {"output": _AIMessage(content="主链回答")}},
+        {"event": "on_chat_model_end", "data": {"output": _AIMessage(content="无tag回答")}},
+    ]
+    emitted = await _run(events)
+    texts = [e for e in emitted if e["type"] == "text"]
+    assert {e["content"] for e in texts} == {"主链回答", "无tag回答"}
 
 
 # ---------------------------------------------------------------------------
@@ -496,19 +567,30 @@ class TestBuildInterruptEvent:
 
 class TestExtractContent:
     def test_string_content(self):
-        assert _extract_text_content(_Chunk(content="hello")) == "hello"
+        assert extract_answer_text("hello") == "hello"
 
     def test_list_content(self):
         chunk = _Chunk(content=[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])
-        assert _extract_text_content(chunk) == "ab"
+        assert extract_answer_text(chunk.content) == "ab"
 
     def test_empty_content(self):
-        assert _extract_text_content(_Chunk(content="")) == ""
+        assert extract_answer_text("") == ""
 
     def test_thinking_from_additional_kwargs(self):
         chunk = _Chunk(additional_kwargs={"reasoning_content": "reasoning"})
-        assert _extract_thinking_content(chunk) == "reasoning"
+        assert extract_thinking_text(chunk) == "reasoning"
 
     def test_thinking_from_content_blocks(self):
         chunk = _Chunk(content=[{"type": "thinking", "thinking": "deep thought"}])
-        assert _extract_thinking_content(chunk) == "deep thought"
+        assert extract_thinking_text(chunk) == "deep thought"
+
+
+def test_build_interrupt_event_plan_branch() -> None:
+    """payload type=plan → InterruptEvent(kind=plan, plan=...)。"""
+    from app.engine.harness_integration.adapters.stream_events import (
+        _build_interrupt_event,
+    )
+
+    evt = _build_interrupt_event({"type": "plan", "plan": "# 目标\n..."})
+    assert evt.kind == "plan"
+    assert evt.plan.startswith("# 目标")

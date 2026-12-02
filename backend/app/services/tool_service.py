@@ -93,29 +93,40 @@ class ToolService:
     async def create_custom_tool(
         *,
         name: str,
-        description: str,
+        description: str = "",
         source: str,
         user_args_schema: dict | None = None,
         llm_args_schema: dict | None = None,
         endpoint: dict | None = None,
         code: str = "",
-        prebuilt_name: str = "",
+        created_by: str = "",
     ) -> dict:
-        """Create a custom tool (openapi / code / prebuilt).
+        """Create a custom tool (openapi / code).
 
         Args:
             user_args_schema: 用户参数 schema（Agent 绑定时填入）。
                 字段标记 sensitive=true 的加密存储。
             llm_args_schema: LLM 参数 schema（运行时 LLM 填入）。
+            created_by: 创建者用户 id（市场/归属展示用）。
         """
         from app.models.tool import Tool
 
+        if source == "code" and (code or "").strip():
+            from app.services.user_tool_service import UserToolService
+
+            UserToolService._validate_code(code)
+
         existing = await ToolService.find_by_name(name)
+        if existing is None:
+            # 跨表归一化查重：组织库（uto_）已有同名（-/_ 变体、大小写）也拦
+            from app.services.user_tool_service import UserToolService
+
+            existing = await UserToolService.find_by_name(name)
         if existing:
             from app.core.errors import ValidationError
             raise ValidationError(
                 code="TOOL_NAME_EXISTS",
-                message=f"工具名 '{name}' 已存在",
+                message=f"工具名 '{name}' 已存在（组织内唯一，不区分大小写与 -/_ 变体）",
             )
 
         tool = Tool(
@@ -126,9 +137,11 @@ class ToolService:
             llm_args_schema=llm_args_schema or {},
             endpoint=endpoint or {},
             code=code,
-            prebuilt_name=prebuilt_name,
         )
         doc = tool.model_dump(by_alias=True)
+        # 归属与广场统计字段（模型未声明，服务层附加——与 markdown 创建路径一致）
+        doc["created_by"] = created_by
+        doc["stats"] = {"load_count": 0, "up": 0, "down": 0}
         db = get_database()
         await db[ToolService.COLLECTION].insert_one(doc)
         logger.info("custom_tool_created", tool_id=doc["_id"], name=name, source=source)
@@ -138,6 +151,7 @@ class ToolService:
     async def create_tool_from_parsed(
         parsed: ParsedSkill,
         source_file: str = "",
+        created_by: str = "",
     ) -> dict:
         """Create a Tool from a parsed Markdown Skill. (AC3)
 
@@ -148,6 +162,7 @@ class ToolService:
         Args:
             parsed: Parsed skill data (name/description/schemas/instructions).
             source_file: Original filename.
+            created_by: 创建者平台用户 id（广场展示真实创建者，§7.6）。
 
         Returns:
             Created Tool MongoDB document.
@@ -167,6 +182,8 @@ class ToolService:
             "source_file": source_file,
             "version": 1,
             "tags": [],
+            "created_by": created_by,
+            "stats": {"load_count": 0, "up": 0, "down": 0},
             "created_at": now_iso,
             "updated_at": now_iso,
         }
@@ -193,6 +210,7 @@ class ToolService:
     async def create_tool_from_directory(
         parsed_dir: ParsedSkillDirectory,
         directory_name: str = "",
+        created_by: str = "",
     ) -> dict:
         """Create a Tool from a parsed Skill directory package.
 
@@ -231,6 +249,8 @@ class ToolService:
             "source_file": directory_name,
             "version": 1,
             "tags": [],
+            "created_by": created_by,
+            "stats": {"load_count": 0, "up": 0, "down": 0},
             "created_at": now_iso,
             "updated_at": now_iso,
         }
@@ -551,6 +571,98 @@ class ToolService:
         return await ToolService.get_tool(tool_id)
 
     @staticmethod
+    async def set_avatar(tool_id: str, avatar_url: str) -> dict | None:
+        """Set only the avatar field.
+
+        The avatar is a cosmetic (display-only) field, not tool config/behavior.
+        Tool has no published-immutability guard, so this is a plain field
+        update. Used by the avatar upload endpoint.
+        """
+        col = ToolService._collection()
+        if await col.find_one({"_id": tool_id}) is None:
+            return None
+        await col.update_one(
+            {"_id": tool_id},
+            {"$set": {"avatar": avatar_url, "updated_at": utc_now().isoformat()}},
+        )
+        return await ToolService.get_tool(tool_id)
+
+    @staticmethod
+    def is_tool_active(tool_doc: dict) -> bool:
+        """官方自定义工具是否可用（存量文档无 status 字段视为 active）。
+
+        仅约束 openapi/code 消费路径；MCP 镜像与其他来源不受影响。
+        """
+        if (tool_doc.get("source") or "") not in ("openapi", "code"):
+            return True
+        return (tool_doc.get("status") or "active") == "active"
+
+    @staticmethod
+    async def set_tool_status(tool_id: str, status: str) -> dict:
+        """启用/停用官方自定义工具（tool:write 调用）。
+
+        启用前校验定义完整性：openapi 必须有 endpoint.url、code 必须有代码——
+        防半成品被 Agent 绑定/工作流直调。停用全局生效（所有解析点跳过）。
+        """
+        from app.core.errors import ValidationError
+
+        if status not in ("active", "disabled"):
+            raise ValidationError(code="TOOL_STATUS_INVALID", message="status 仅支持 active | disabled")
+        doc = await ToolService.get_tool(tool_id)
+        if doc is None:
+            raise ValidationError(code="TOOL_NOT_FOUND", message=f"Tool {tool_id} 不存在")
+        if (doc.get("source") or "") not in ("openapi", "code"):
+            raise ValidationError(code="TOOL_STATUS_UNSUPPORTED", message="仅自定义工具（openapi/code）支持启停")
+
+        if status == "active":
+            missing: list[str] = []
+            if doc.get("source") == "openapi" and not (doc.get("endpoint") or {}).get("url"):
+                missing.append("endpoint.url")
+            if doc.get("source") == "code" and not (doc.get("code") or "").strip():
+                missing.append("code")
+            # 凭证完整性：定义了 user_args_schema 的字段必须在 org_user_args 配齐
+            props = (doc.get("user_args_schema") or {}).get("properties") or {}
+            org_args = doc.get("org_user_args") or {}
+            missing += [
+                key for key in props
+                if not (isinstance(org_args.get(key), str) and org_args[key].strip())
+            ]
+            if missing:
+                raise ValidationError(
+                    code="TOOL_DEFINITION_INCOMPLETE",
+                    message=f"工具定义/凭证不完整，无法启用：缺少 {'、'.join(missing)}",
+                )
+
+        await ToolService._collection().update_one(
+            {"_id": tool_id},
+            {"$set": {"status": status, "updated_at": utc_now().isoformat()}},
+        )
+        logger.info("tool_status_changed", tool_id=tool_id, status=status)
+        return await ToolService.get_tool(tool_id) or doc
+
+    @staticmethod
+    async def save_org_args(admin_id: str, tool_id: str, user_args: dict) -> dict | None:
+        """配置官方工具的工具级统一凭证（sensitive 加密，全使用点共用）。
+
+        合并语义（与组织库一致）：提交中缺失的字段保留旧值。
+        """
+        from app.services.user_tool_service import UserToolService
+
+        doc = await ToolService.get_tool(tool_id)
+        if doc is None:
+            return None
+        if (doc.get("source") or "") not in ("openapi", "code"):
+            raise ValidationError(code="TOOL_STATUS_UNSUPPORTED", message="仅自定义工具（openapi/code）支持凭证配置")
+        merged = {**(doc.get("org_user_args") or {}), **(user_args or {})}
+        encrypted = await UserToolService.encrypt_user_args(tool_id, merged)
+        await ToolService._collection().update_one(
+            {"_id": tool_id},
+            {"$set": {"org_user_args": encrypted, "updated_at": utc_now().isoformat()}},
+        )
+        logger.info("tool_org_args_saved", by=admin_id, tool_id=tool_id)
+        return await ToolService.get_tool(tool_id)
+
+    @staticmethod
     async def delete_tool(tool_id: str) -> bool:
         """Delete a Tool by ID. (AC5)
 
@@ -589,12 +701,66 @@ class ToolService:
                 details={"agent_names": agent_names},
             )
 
+        # Check published workflow references（工具节点 config.tool_id 可存
+        # id 或 name——resolve_runnable_tool 对官方工具支持按名匹配，双匹配）
+        referencing_wfs = await get_database()["workflows"].find(
+            {
+                "status": "published",
+                "nodes": {
+                    "$elemMatch": {
+                        "type": "tool",
+                        "config.tool_id": {"$in": [tool_id, existing_doc.get("name", "")]},
+                    }
+                },
+            },
+            {"name": 1},
+        ).to_list(length=100)
+        if referencing_wfs:
+            wf_names = [w.get("name", w.get("_id", "")) for w in referencing_wfs]
+            raise ConflictError(
+                code="TOOL_IN_USE",
+                message=(
+                    f"工具 '{existing_doc.get('name')}' 正在被以下已发布工作流引用，"
+                    f"无法删除：{', '.join(wf_names)}。请先在工作流中移除该工具节点"
+                    "或将工作流下架。"
+                ),
+                details={"workflow_names": wf_names},
+            )
+
         result = await col.delete_one({"_id": tool_id})
         if result.deleted_count > 0:
+            # 级联清理 custom_tools 绑定（skill_ids/tool_ids 走上方禁删守卫，
+            # custom_tools 走级联——与组织工具 UserToolService.delete_tool 一致）
+            await get_database()["agents"].update_many(
+                {"custom_tools.tool_id": tool_id},
+                {"$pull": {"custom_tools": {"tool_id": tool_id}}},
+            )
+            # MCP 镜像删除 → 失效运行时工具缓存（mcp_tool_cache 纯 DB 构造，
+            # 镜像没了该连接工具即不可用）。update_tool 仅改 tags、不影响
+            # 构造，无需失效。
+            if existing_doc.get("source") == "mcp":
+                mcp_conn_id = existing_doc.get("mcp_connection_id") or ""
+                if mcp_conn_id:
+                    from app.engine.tool.mcp_tool_cache import invalidate_cache
+
+                    invalidate_cache(mcp_conn_id)
+
             # Clean up skill files on disk
             tool_name = existing_doc.get("name")
             if tool_name:
                 delete_skill_dir(tool_name)
+
+            # Best-effort: 删除该 Tool 的头像文件（失败仅记日志，不阻断删除）
+            try:
+                import pathlib
+
+                from app.core.config import settings
+
+                avatar_file = pathlib.Path(settings.SKILL_AVATARS_CONTAINER_DIR) / f"{tool_id}.png"
+                if avatar_file.exists():
+                    avatar_file.unlink()
+            except Exception as exc:
+                logger.warning("tool_avatar_cleanup_failed", tool_id=tool_id, error=str(exc))
 
             logger.info(
                 "tool_deleted",

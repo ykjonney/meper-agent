@@ -50,6 +50,42 @@ if not result.is_valid:
 | `tool` | `tool_id` |
 | `gateway` | `conditions`（警告级别） |
 
+agent 节点的输出模型与 opt-in 配置另有专项校验：
+
+**agent 输出 = 类 API 返回的 JSON 对象**（v3 契约，所有执行分支结构恒定，下游引用永不踩空）：
+
+| 字段 | 类型 | 说明 |
+|-----|---------|------|
+| `response` | string / object / array | 核心内容：默认文本；声明返回结构后为原生 dict/list；abort 走信息不足分支时为终止原因 |
+| `agent_id` | string | 固定 |
+| `files` | array | 产出文件（abort 分支时恒为 `[]`） |
+| `usage` | object | token 用量（abort 分支时恒为 `{}`） |
+
+abort（agent 调 `abort_workflow`）两出口：未配置 `insufficient_branch` 时节点直接
+失败（abort 原因即 `error_message`，错误码 `AGENT_INPUT_INSUFFICIENT`）；配置了则
+success 并只执行该分支，abort 原因汇总写入 `response` 供澄清节点引用。路由/失败
+信号由节点执行层的 `selected_branch`/`success` 承担，不占输出字段（v3 移除了
+`status`/`needed_info`/`thinking`——`thinking` 类调试信息经
+`/tasks/{task_id}/nodes/{node_id}/timeline` 执行明细查看）。
+
+- **`insufficient_branch`（信息不足分支）**：abort_workflow 触发时不再硬失败，而是
+  走该澄清分支（典型：human 澄清节点）。校验
+  目标节点存在且不指向自身（计入连边索引，参与 DAG/孤儿检测）。
+- **`response_schema`（response 返回结构）**：`{type: "text"|"object"|"array",
+  fields: [...]}`；字段 `{name, type: string|number|boolean|enum|object,
+  required, is_list, enum_values, description, fields}`——**is_list 列表标志
+  可作用于任意层级的任意类型**（文本列表 / 枚举列表 / 对象列表），对象可继续
+  嵌套（建议 ≤3 层，防御上限 5 层）。校验：type 白名单、字段名须为合法标识符
+  （特殊字符会破坏 `{{node.response.field}}` 引用）、enum 必须带非空
+  `enum_values`、超 5 层嵌套报错。运行时 Agent 最终回复必须是符合契约的
+  JSON（违规自动带反馈重试一次，二次违规按 `AGENT_OUTPUT_SCHEMA_VIOLATION`
+  失败），解析后的原生 dict/list 写入 `response`，下游
+  `{{node.response.field.sub}}` 直接取值；array 用数字下标
+  （`{{node.response.0.title}}`）。
+
+注意：DAG 不允许回边，信息不足分支澄清后不能回环重跑原 agent 节点，需由作者
+接续新节点。
+
 ### 4. 循环调用检测（异步）
 
 静态分析 Agent→Workflow→Agent 的调用链，检测潜在的循环调用：
@@ -136,9 +172,22 @@ await engine.run_and_persist(task_id)
 | `MISSING_AGENT_ID` | ERROR | Agent 节点缺少 agent_id |
 | `MISSING_WORKFLOW_ID` | ERROR | Subflow 节点缺少 workflow_id |
 | `MISSING_TOOL_ID` | ERROR | Tool 节点缺少 tool_id |
-| `MULTIPLE_START_NODES` | WARNING | 多个 start 节点 |
+| `TOOL_SKILL_SOURCE` | WARNING | 前端校验：Tool 节点选了 markdown/skill 来源工具——仅透传说明，完整执行需下游 Agent 节点 |
+| `INVALID_INSUFFICIENT_BRANCH` | ERROR | agent 节点 insufficient_branch 指向不存在/自身的节点 |
+| `INVALID_RESPONSE_SCHEMA` | ERROR | agent 节点 response_schema 结构定义不合法（类型/字段名/枚举/嵌套超两层） |
+| `DANGLING_NEXT_TARGET` | ERROR | 路由出口（next_nodes / gateway conditions+default / parallel branches）指向不存在的节点（已被删除） |
+| `MULTIPLE_START_NODES` | ERROR | start 节点只能有一个（唯一入口） |
 | `ORPHAN_NODE` | WARNING | 孤立节点（不可达） |
 | `EMPTY_GATEWAY_CONDITIONS` | WARNING | Gateway 无条件 |
+| `GATEWAY_NO_DEFAULT` | WARNING | Gateway 未配默认分支——条件全不匹配时该路径静默终止 |
+
+运行时配套行为：
+
+- **start 唯一**：引擎只执行第一个 start 节点（校验器已在保存期拦截多 start，
+  运行时取第一个作兜底并记 `workflow_multiple_start_nodes` 日志）。
+- **未达 end 完成**：任务完成时若未经过任何 end 节点（如网关全不匹配且无默认
+  分支、漏连线），追加 `workflow_completed_without_end` timeline 警告事件——
+  不改成功/失败语义，仅提升可观测性。
 
 ## 使用场景
 
@@ -234,3 +283,24 @@ def test_my_new_rule():
 - `backend/app/services/workflow_service.py` — 保存时验证
 - `backend/app/engine/workflow/engine.py` — 执行前验证
 - `backend/tests/test_workflow_validator.py` — 测试用例
+
+## Loop 节点校验（M3，ADR 见 `loop-node-adr.md`）
+
+loop 节点 = 受控循环（闭包子图），config：`{body: [...], body_entry, max_iterations(1..100), converge_expr?}`。
+循环体成员的下游必须封闭在体内（出口由 loop 节点的下游接线接管）；体本身必须是 DAG（循环由 loop 驱动而非回边表达）。
+收敛表达式为 Jinja2 布尔表达式，**比较运算须整体在花括号内**：`{{ critic.verdict == 'approve' }}`（`{{x}} == 'y'` 会被渲染成非空字符串恒真）。
+
+| 错误码 | 级别 | 条件 |
+|---|---|---|
+| `LOOP_BODY_EMPTY` | ERROR | body 为空或成员节点不存在 |
+| `LOOP_ENTRY_NOT_IN_BODY` | ERROR | body_entry 不是 body 成员 |
+| `LOOP_MAX_ITERATIONS_RANGE` | ERROR | max_iterations 不在 1..100 |
+| `LOOP_NESTED_NOT_SUPPORTED` | ERROR | body 成员含 loop 节点（嵌套循环暂不支持） |
+| `LOOP_BODY_LABEL_CONFLICT` | ERROR | body 成员同名——输出变量与轮次快照按步骤名区分，同名会互相覆盖 |
+| `LOOP_STRUCTURAL_NODE_IN_BODY` | ERROR | body 成员含 start/end（结构性节点不可入体） |
+| `LOOP_BODY_NOT_CLOSED` | ERROR | 体成员的下游指向 body 之外（不得旁路） |
+| `LOOP_BODY_CYCLE` | ERROR | body 内部存在环（体应是 DAG） |
+| `LOOP_CONVERGE_REF_INVALID` | ERROR | 收敛表达式引用非 body 成员且非 loop 上游 |
+| `LOOP_FORWARD_REF` | ERROR | 体成员引用所属 loop 的输出键（iterations/converged/rounds，循环结束才定稿）；当前轮号用 `{{system.loop_round}}` |
+
+运行时语义：体成员变量引用循环前上游合法（loop→body_entry 虚拟边保证拓扑上游）；体内每轮写裸键（=最新轮）+ `loop.rounds[N]` 不可变历史；每轮完成写 progress checkpoint（崩溃从最后完成轮续跑）。
