@@ -194,6 +194,40 @@
   - 压缩阈值、保留多少近期消息、并发 Execution 如何隔离上下文等细节仍待验证。
 - **详细设计：** [Collaboration History & Agent Context Design](./collaboration-history-context-design.md)。
 
+### PD-038：Project Artifact 默认采用独立工作副本与乐观并发控制
+
+- **状态：Confirmed（核心原则） / Proposed（具体实现策略）**
+- **决策：** 多人和多个 Agent 默认允许并行修改同一个 Project Artifact；每个修改者在独立 Working Copy 中工作，创建时记录基础 Artifact Version。提交时检查基础版本，若当前版本已变化，则保留候选修改、不覆盖当前正式版本，并进入冲突处理。
+- **影响：**
+  - 不以文件全局锁作为默认并发策略。
+  - 人和 Agent 遵循相同的版本保护规则。
+  - 冲突不等于 Work 失败，候选修改不得丢失。
+  - 冲突解决和合并建议最终采纳时必须重新检查最新正式版本。
+  - 按内容类型选择 Diff、合并候选或人工版本选择；不要求所有格式都支持自动合并。
+- **详细设计：** [Project Artifact 与并发协作设计](./project-artifact-collaboration-design.md)。
+
+### PD-039：Work 可分阶段提交，相关多文件修改使用 Change Set 组织
+
+- **状态：Confirmed（核心方向） / Proposed（边界细节）**
+- **决策：** Work 不必等到完成才能提交成果，可以在执行过程中分阶段采纳修改。多个相互依赖的文件修改可以组织为 Change Set，默认整体检查和采纳；若 Agent 能确认部分修改独立且没有依赖关系，可以在提交前拆分为多个 Change Set 分别处理。
+- **影响：**
+  - 一个 Work 可以产生多个 Change Set。
+  - Change Set 不是 Work、Artifact Version、Workspace Revision 或 Git Commit 的别名。
+  - 同一 Change Set 内若有必要修改发生冲突，默认整体暂不采纳，避免形成不一致状态。
+  - 跨存储域不承诺分布式原子提交，部分成功必须明确表达。
+- **详细设计：** [Project Artifact 与并发协作设计](./project-artifact-collaboration-design.md)。
+
+### PD-040：Git 是可选的底层协作方式，不是 Project Artifact 的前提
+
+- **状态：Confirmed（产品原则） / Proposed（集成细节）**
+- **决策：** Project 可以包含代码，也可以包含其他类型的成果。是否关联和使用 Git 由用户/团队选择；产品不能要求所有 Project 建立 Git Repository，也不能要求用户为了使用 Agent 理解 Git。非 Git 资源通过 Artifact Version、Working Copy、Change Set 和版本检查提供基础协作能力。
+- **影响：**
+  - 已有 Git 仓库可以按用户/团队选择接入。
+  - Git 负责其仓库范围内适合 Git 的代码和文本版本协作；Artifact 负责产品层成果身份、归属、发布、访问、引用和交付。
+  - 不强迫 Office、PDF、图片、视频等资源进入 Git。
+  - 用户选择 Git 后可以使用 Branch、Commit、Diff、Merge 等专业能力；它们不是产品层必须暴露的概念。
+- **详细设计：** [Project Artifact 与并发协作设计](./project-artifact-collaboration-design.md)。
+
 ## Open Questions
 1. Personal Work 转入 Project 的具体操作语义：迁移、关联、复制还是创建协作 Work。
 2. Personal Artifact 分享后的归属、访问控制继承、撤销与版本可见性。
