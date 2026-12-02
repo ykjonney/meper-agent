@@ -112,16 +112,15 @@ Agent、用户和外部工具对文件内容的修改均由 Runtime 统一纳入
 
 ### 4.2 并发
 
-沿用已确认的乐观并发控制方向：
+并发修改采用独立工作副本与乐观并发检查，详细产品行为见 [Project Artifact 与并发协作设计](./project-artifact-collaboration-design.md)。
 
 - 多 Session 并发读取允许。
-- 不同文件并行修改允许。
-- 同一文件并行修改必须检测冲突，禁止静默覆盖。
-- 同一 Conversation 的多个 Work 默认共享 Workspace。
-- 需要隔离的并行 Work 使用 Working Copy，基于某个 Workspace Revision 创建。
-- Working Copy 完成后检查基础 Revision 和文件版本，检测冲突后再提交。
-- 多节点通过 Revision CAS 保证提交一致性；Lease / Fencing Token 可用于阻止失效执行者继续写入。
+- 多人和多个 Agent 默认允许并行修改同一个 Artifact。
+- 每个修改者在独立 Working Copy 中修改，创建时记录基础 Artifact Version。
+- 提交时检查基础版本；版本已变化则保留候选修改，不覆盖当前正式版本，并进入冲突处理。
 - 不以 Workspace 全局锁作为默认并发方案。
+- 多文件且相互依赖的修改可以使用 Change Set 组织；同一一致性域内整体检查和采纳。
+- Workspace Revision / CAS 等运行时一致性机制属于实现策略，不能替代产品层的候选保留、冲突处理和采纳规则。
 
 ## 5. 删除与回收站
 
