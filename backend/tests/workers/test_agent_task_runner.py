@@ -55,6 +55,8 @@ async def test_invoke_error_marks_failed() -> None:
     with (
         patch("app.services.task_service.TaskService.get_task", new=AsyncMock(side_effect=[_task_doc(), _task_doc(status="running")])),
         patch("app.services.task_service.TaskService.transition_task", new=fake_transition),
+        # invoke 前的 started_at 写回（runner L50 无条件调用），不 mock 会真连 Mongo
+        patch("app.services.task_service.TaskService.update_task_output", new=AsyncMock()),
         patch("app.services.agent_execution_service.AgentExecutionService.invoke", new=AsyncMock(side_effect=RuntimeError("boom"))),
     ):
         result = await run_agent_async("task_1")

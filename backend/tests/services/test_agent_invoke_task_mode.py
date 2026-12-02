@@ -35,6 +35,7 @@ async def test_invoke_passes_workflow_context_and_checker() -> None:
         patch("app.services.agent_execution_service._assemble_messages", new=lambda *a: []),
         patch("app.services.agent_execution_service._load_legacy_records", new=AsyncMock(return_value=[])),
         patch("app.services.session_service.SessionService.get_session", new=AsyncMock(return_value={"total_tokens": 0})),
+        patch("app.services.session_service.SessionService.add_tokens", new=AsyncMock()) as add_tok,
         patch("app.engine.harness_integration.invoke", new=fake_harness_invoke),
         patch("app.services.agent_execution_service._record_execution_log", new=AsyncMock()),
         patch("app.services.agent_execution_service.messages_to_timeline_entries", new=lambda *a, **k: []),
@@ -50,3 +51,4 @@ async def test_invoke_passes_workflow_context_and_checker() -> None:
     assert captured.get("cancel_checker") is checker
     assert isinstance(resp, ExecutionResponse)
     assert resp.total_tokens == 15
+    add_tok.assert_awaited_once_with("session_new", 15)

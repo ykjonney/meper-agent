@@ -38,7 +38,9 @@ def test_text_dump() -> None:
     assert TextEvent(content="x").model_dump() == {
         "type": "text",
         "content": "x",
+        "final": False,  # 缺省非终答；无工具调用→END 的文本才 final=True
     }
+    assert TextEvent(content="x", final=True).model_dump()["final"] is True
 
 
 def test_tool_call_start_dump() -> None:
@@ -55,13 +57,15 @@ def test_tool_call_dump() -> None:
 
 
 def test_tool_result_dump() -> None:
-    # status defaults to "success"; tool_call_id defaults to "" (backward compat).
+    # status defaults to "success"; tool_call_id defaults to "" (backward compat);
+    # duration_ms defaults to 0 (旧数据无计时).
     assert ToolResultEvent(tool_name="bash", content="ok").model_dump() == {
         "type": "tool_result",
         "tool_name": "bash",
         "content": "ok",
         "status": "success",
         "tool_call_id": "",
+        "duration_ms": 0,
     }
     # error status is settable for failed tool invocations
     assert ToolResultEvent(
@@ -72,7 +76,12 @@ def test_tool_result_dump() -> None:
         "content": "boom",
         "status": "error",
         "tool_call_id": "",
+        "duration_ms": 0,
     }
+    # duration_ms 可设置——过程卡步骤行「执行命令 git status  0.4s」的数据源
+    assert ToolResultEvent(tool_name="bash", content="ok", duration_ms=412).model_dump()[
+        "duration_ms"
+    ] == 412
 
 
 def test_error_dump_source_values() -> None:

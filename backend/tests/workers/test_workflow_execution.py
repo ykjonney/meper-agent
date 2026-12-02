@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 class TestRunWorkflowTask:
     """Tests for run_workflow_task."""
 
+    @patch("app.services.task_service.TaskService.get_task", new=AsyncMock(return_value={"_id": "task_xxx"}))
     @patch("app.workers.tasks.workflow_execution.WorkflowEngine")
     async def test_run_success(self, mock_engine_class: MagicMock) -> None:
         """Should run the engine and return success."""
@@ -25,6 +26,7 @@ class TestRunWorkflowTask:
         assert result["task_id"] == "task_xxx"
         mock_engine.run_and_persist.assert_awaited_once_with("task_xxx")
 
+    @patch("app.services.task_service.TaskService.get_task", new=AsyncMock(return_value={"_id": "task_missing"}))
     @patch("app.workers.tasks.workflow_execution.WorkflowEngine")
     async def test_run_task_not_found(self, mock_engine_class: MagicMock) -> None:
         """Engine returns empty dict when task/workflow not found — should
@@ -40,6 +42,7 @@ class TestRunWorkflowTask:
         assert result["status"] == "skipped"
         assert result["task_id"] == "task_missing"
 
+    @patch("app.services.task_service.TaskService.get_task", new=AsyncMock(return_value={"_id": "task_fail"}))
     @patch("app.workers.tasks.workflow_execution.WorkflowEngine")
     async def test_run_engine_raises(self, mock_engine_class: MagicMock) -> None:
         """Should return error if engine raises (engine usually handles its
