@@ -7,7 +7,10 @@ FROM node:22-alpine AS frontend-builder
 
 WORKDIR /app
 
-COPY frontend-studio/package.json frontend-studio/package-lock.json ./
+# .npmrc 必须随装随拷：lockfile 是按 legacy-peer-deps 语义生成的（@lobehub/icons
+# 与 lucide-react 的 peer 组合），npm ci 严格校验会 ERESOLVE 拒装（见
+# frontend-studio/.npmrc 头注）
+COPY frontend-studio/package.json frontend-studio/package-lock.json frontend-studio/.npmrc ./
 # npmmirror：官方源经代理常 ECONNRESET（同 release/build_package.sh 的教训）；
 # --registry 覆盖 lock 中 resolved 指向 npmjs.org 的 URL（npm 对默认 registry 的
 # URL 会替换为当前 registry，两份 lock 因此统一走国内镜像）
