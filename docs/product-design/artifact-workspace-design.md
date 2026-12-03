@@ -4,7 +4,7 @@
 >
 > 日期：2026-12-03
 >
-> 本文修订此前以持久化 Workspace、WorkspaceBinding、WorkspaceRevision 为中心的设计。修订目标是从用户实际使用和多节点运行出发，保留必要能力，不为内部实现增加用户不需要理解的领域对象。
+> **状态变更（2026-12-03）：Superseded for MVP。** 本文是此前 Artifact / Working Copy / Change Set 中心方案的历史记录。当前 MVP 以 Personal Space / Project Space 作为长期文件空间，直接共享 Space 并采用 Space 级单写多读；请以 [Space、Workspace、Storage 与 Sandbox 设计](./space-workspace-storage-design.md) 为准。本文中的 ArtifactVersion、Working Copy、Change Set 等能力可作为未来增强方向保留。
 
 ## 1. 设计结论
 
