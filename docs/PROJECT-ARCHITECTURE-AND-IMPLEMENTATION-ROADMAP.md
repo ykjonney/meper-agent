@@ -178,7 +178,7 @@ Worker
 |---|---|---|
 | 产品战略 | Baseline；核心方向已确认 | 后续仅按产品反馈调整 |
 | Agent Domain | Design Baseline；主要决策已确认，治理细节仍有 Open | 评审权限矩阵、撤销和版本依赖 |
-| 跨领域 Domain Model | Proposed | 评审 Work / Work Run / Conversation / Space 关系 |
+| 跨领域 Domain Model | Product Domain Baseline | 后续按实现反馈维护，不恢复旧 Collaboration Space / Work Run 中心模型 |
 | Execution Model | 修订草案；代码已有较多基础设施 | 完成协议评审、对照代码和生产一致性验证 |
 | Execution Architecture | 有具体实施架构与 E0–E9 顺序 | 按阶段实施并完成集成验证 |
 | Work / Task Domain | 产品边界已确认；简化模型为当前基线 | 验证最小字段、状态和 UI 呈现，不提前建设多层 Plan 对象 |
@@ -366,23 +366,23 @@ InvocationInput
 - Checkpoint、事件和状态水位一致。
 - 关键恢复场景有集成测试和可操作的排障信息。
 
-### Phase 2 — Plan Persistence 与 Task State Coordinator
+### Phase 2 — Work / Task 最小持久化与状态管理
 
-目标：建设业务任务管理层，不重建 Durable Execution。
+目标：支持必要的持续工作闭环，不引入多层计划对象。
 
 工作：
-- 建设 Work Run、Work Plan、Plan Version、Plan Task、Task Revision、Task Runtime State、Task Attempt 的持久化模型。
-- 建设 Task State Coordinator，统一 Task / Attempt 状态写入口。
-- 落地命令幂等、CAS、活动 Attempt 唯一约束。
-- 建设 Plan Outbox / Inbox，与 Execution Event 保持不同聚合边界。
-- 实现 Plan Version 构建、Prepare、激活和恢复协议。
-- MVP 先限制一个 Task 最多一个活动 Attempt；一个 Attempt 可以关联多个 Execution / Delegation。
+- 明确 Work 的 Owner Conversation、目标、状态、Project 关联和最终验收要求。
+- 持久化必要的 Task 列表、简单依赖、状态、结果摘要和 Evidence 引用。
+- 让 Work 跨 Execution 延续；Execution 结束不自动结束 Work。
+- 实现 Agent 对 Work / Task 的受控更新，以及用户打断、阻塞、审批等待和恢复。
+- Todo 继续作为独立轻量提醒，不与 Task 双重维护同一事实。
+- 先使用现有数据库事务/CAS 能力解决实际并发写入，不预先建设通用 Plan Outbox / Attempt Coordinator。
 
 退出条件：
-- Plan 状态不会被 Execution 状态或旧 TaskService 直接覆盖。
-- 并发 Start / Complete / Replan 有确定性结果。
-- Outbox / Inbox 可在重复投递下幂等处理。
-- Plan Version 激活和部分 Task 协调可恢复。
+- Work 有唯一 Owner Conversation 和明确业务状态。
+- Work / Task 状态不会被 Execution 技术状态直接覆盖。
+- Execution 恢复与业务任务重试语义清晰。
+- Todo 不替代 Work Task，也不会因上下文压缩丢失。
 
 ### Phase 3 — Agent Runtime 与 Work / Execution 集成
 
@@ -441,24 +441,24 @@ InvocationInput
 - Skill 不需要绕过 Runtime 直接访问未授权资源。
 - Sandbox 资源创建、使用、回收和审计可追踪。
 
-### Phase 6 — Collaboration / Artifact MVP 闭环
+### Phase 6 — Personal / Project Space 文件闭环
 
-目标：让 Agent 执行的工作能进入团队协作并形成正式交付。
+目标：用户和 Agent 可以在个人及项目空间中长期管理文件，且 Sandbox / Worker 故障不影响已保存内容。
 
 工作：
-- 建设基础 Organization / Project / Space Membership。
-- 支持 Message、Thread、@Agent 和 Work 关联。
-- 建设基础 Proposal / Decision 流程，区分 AI 建议和正式决策。
-- 建设 Work / Assignment / Interaction 的基础产品流程。
-- 建设 Artifact、Artifact Version、Artifact Link 和基础访问控制。
-- 将执行产物、验证证据和协作决策关联起来。
-- 建设基础 Activity / Inbox 投影，不把 Execution Event 直接当成所有产品活动。
+- 建设 Personal Space / Project Space 的创建、成员、权限和配额基础能力。
+- 统一文件访问接口，清理持久化路径对 Worker 本地盘的依赖。
+- 验证共享持久化文件系统；JuiceFS + S3 作为优先候选而非预设选型。
+- 建设 Worker Mount Supervisor、挂载健康检查和故障隔离。
+- Sandbox 仅挂载授权目录，不暴露 Storage 凭证。
+- 实现 Space 单写多读的跨 Worker 写入协调，并覆盖用户 UI 编辑。
+- 支持目录浏览、上传、下载、预览、创建、编辑、移动和删除。
 
 退出条件：
-- 用户可以从 Agent 或 Space 发起 Work。
-- 人与 Agent 可以围绕 Work 讨论、分配和处理必要交互。
-- Work 结果可以保存在授权 Space，并由有权限的成员和 Agent 继续使用。
-- Proposal、Decision、Artifact 和执行证据之间可追溯。
+- 不同 Worker 可访问同一份持久化 Space 文件。
+- Worker / Sandbox 销毁不影响已写入文件。
+- 不能确认旧写入者已隔离时不会错误转移写入权。
+- 用户和 Agent 通过同一授权边界访问 Space 文件。
 
 ### Phase 7 — MVP 集成验证与旧路径切换
 
