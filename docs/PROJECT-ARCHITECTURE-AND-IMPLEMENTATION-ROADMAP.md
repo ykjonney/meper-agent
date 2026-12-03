@@ -31,24 +31,23 @@
 
 ### 2.1 产品定位
 
-**Enterprise Intelligent Work Coordination Platform（企业智能工作协调平台）**。
+**Personal Agent 产品体验，具备企业级协作、安全与治理能力。**
 
-平台让企业员工、AI Agent 与企业业务能力共同参与工作，完成沟通、协调、决策、执行与交付。
+用户通过 Personal Agent 理解需求、委托工作、管理个人文件，并在需要时进入 Project 与其他成员和 Agent 协作。企业能力为个人 Agent 提供身份、权限、共享空间、安全、审计和治理，不把产品主体验改造成传统项目管理或工作流平台。
 
-核心闭环：
+核心体验：
 
-`Discussion → AI Understanding → Work Planning → Collaborative Execution → Deliverables & Decisions`
+`User ↔ Primary / Personal Agent → Personal / Project Space → Work → Result`
 
-用户主要通过 Agent 发起和推进工作；Collaboration 提供人和 Agent 的共同工作环境；Artifact 承载可管理、可共享和可交付的结果。**Work 是 Agent、Collaboration 和 Artifact 之间的业务枢纽。**
+### 2.2 核心原则
 
-### 2.2 核心产品原则
-
-1. 人和 Agent 都是工作参与者，但 Agent 的身份不等于它拥有资源权限。
-2. Message、Work、Plan Task、Execution、Artifact、Proposal 和 Decision 是不同对象，不以聊天消息或单一 Task 表达所有事实。
-3. Agent 负责目标理解与规划；Workflow/DAG 负责确定性、可复用、可验证的流程控制，两者采用 Hybrid 模式。
-4. 执行事实、业务状态和授权状态必须有明确权威来源。
-5. 执行需要持久化、可观测、可审计、可暂停和可恢复。
-6. MVP 聚焦核心闭环，但保留高级能力的合理扩展点；暂缓实现不等于产品不做。
+1. Agent / Conversation 是主要入口；用户不必先创建 Project、Work 或 Workflow。
+2. 简单任务直接完成；只有需要持续推进、恢复、阻塞处理或验收时才创建 Work。
+3. Personal Space / Project Space 是用户可见的长期文件空间；用户不必理解 Artifact 才能管理文件。
+4. Work 是持续业务目标及其任务/计划状态；Execution 是一次实际运行。
+5. Agent 自主规划和委派，但权限、审批、存储访问与恢复由 Runtime 保证。
+6. MVP 聚焦核心闭环，不提前引入没有真实需求支撑的多层领域对象；暂缓不代表产品不做。
+7. 产品设计和代码现状必须分开记录；目标架构不能被误写为已实现能力。
 
 详细依据：[产品战略基线](./product-design/product-strategy.md)。
 
@@ -58,116 +57,110 @@
 
 | 层次 | 核心对象 | 主要职责 | 权威边界 |
 |---|---|---|---|
-| Organization & Identity | Organization、User、Team、Membership、Principal | 租户、身份、组织成员与治理边界 | 身份和组织归属 |
-| Project & Collaboration | Project、Space、Conversation、Message、Thread、Proposal、Decision、Activity | 讨论、上下文、协作、提案和决策 | 协作事实 |
-| Work Management | Work、Assignment、Work Run、Interaction | 业务目标、责任分配、一次业务推进周期和人工交互 | Work 目标与业务生命周期 |
-| Planning | Work Plan、Plan Version、Milestone、Plan Task、Task Revision、Task Attempt、Verification、Evidence | 将目标拆解为可分配、可追踪、可验证的工作 | 计划结构与 Task 业务状态 |
-| Agent | Agent Definition、Agent Version、Access、Participation、Delegation Binding | Agent 身份、所有权、配置、能力、记忆和委派配置 | Agent 配置与访问关系 |
-| Execution | Execution、Step、Lease、Checkpoint Manifest、Execution Event、ToolInvocation、ResourceBinding | 技术执行、调度、恢复、副作用与资源生命周期 | 技术执行事实 |
-| Context & Memory | Context Session、Execution Conversation、History Session、Memory Namespace、Context Snapshot | 模型上下文连续性、历史回溯和记忆隔离 | 历史事实与模型上下文分别管理 |
-| Artifact | Artifact、Artifact Version、Artifact Link、Artifact Access | 产物归档、版本、关联、共享和交付 | 产物及访问事实 |
-| Governance | Policy、Grant、Audit、Quota、Security | 有效权限、审计、安全与企业治理 | 授权和治理事实 |
+| Identity & Organization | User、Organization、Team、Membership、Principal | 用户身份、租户、组织治理 | 身份与组织归属 |
+| Agent | Agent Definition、Version、Access、Delegation Binding | Primary / Personal Agent、专业 Agent、能力与委派配置 | Agent 身份、配置与访问 |
+| Conversation | Conversation、Message、History、Context Session | 交互历史与模型执行上下文 | 用户可见历史与模型上下文分别管理 |
+| Project | Project、Membership、Project Context | 跨 Conversation 的项目协作边界 | 项目成员与共享上下文 |
+| Space & Files | Personal Space、Project Space、Directory、File | 长期文件管理与共享 | 文件归属、目录和访问范围 |
+| Work | Work、Task、Todo Reminder、Evidence、Verification | 持续业务目标、任务状态和验收 | Work 目标与业务进度 |
+| Execution | Execution、Step、Lease、Checkpoint、Event、ToolInvocation、ResourceBinding | 一次运行、调度、恢复和外部副作用 | 技术执行事实 |
+| Workspace / Storage / Sandbox | Workspace Access、Storage Provider、Sandbox、Worker Mount | Space 文件访问、持久化和隔离执行 | 文件持久化与运行环境分离 |
+| Governance | Policy、Grant、Approval、Audit、Quota | 权限、审批、安全与企业治理 | 有效授权与审计事实 |
+| Artifact / Delivery | Artifact、Version、Review、Publish | 未来成果交付、审阅与发布能力 | 非 MVP 文件系统前提 |
 
-这张表是目标领域地图，不代表所有对象都需要在 MVP 中独立建表或独立服务。
+这些是领域责任边界，不意味着每个名词都必须成为独立数据库集合或微服务。
 
-### 3.2 核心对象关系
+### 3.2 核心关系
 
 ```text
-Organization / User
-       │
-       ├── Project ───────────────┐
-       │      │                   │
-       │      └── Collaboration Space
-       │                 │
-       │             Conversation / Message
-       │                 │
-       └── Work ◄────────┘  (显式关联，不是父子包含)
-              │
-              └── Work Run
-                    │
-                    ├── Work Plan
-                    │     └── Plan Version
-                    │           └── Plan Task / Revision
-                    │                 └── Task Attempt
-                    │
-                    ├── Agent Assignment / Delegation
-                    │
-                    └── Execution(s)
-                          ├── Step
-                          ├── Checkpoint Manifest
-                          ├── Execution Event
-                          ├── ToolInvocation
-                          └── ResourceBinding
+User
+ ├── Primary / Personal Agent
+ ├── Personal Space
+ └── Conversations
+       └── Work (optional, unique Owner Conversation)
+             ├── Tasks (optional, simple list / dependencies)
+             ├── Agent Delegations
+             └── Executions (one or more over Work lifetime)
 
-Work / Work Run / Project / Space
-       └── Artifact Links ──> Artifact / Artifact Version
+Organization / Project
+ └── Project Space
+      ├── shared files
+      └── accessible by authorized members and Agents
+
+Worker
+ └── Sandbox
+      └── authorized Workspace mount
+             └── persistent Space storage
 ```
 
-关键关系约束：
-- Project、Space、Work、Artifact 采用显式关联，不强制单根树形层级。
-- 一个 Work 可以在没有 Project 或 Space 的情况下开始。
-- 一个 Work Run 可以包含多个技术 Execution；一个 Task Attempt 也可以关联多个 Execution / Delegation。
-- Plan Task 是业务工作单元，不等于 Execution、Workflow Step、模型调用或 Tool Invocation。
-- Agent Definition 可复用；一次执行使用明确的 Agent 配置和授权上下文。
-- 多 Agent 默认通过 Work、Plan、Decision、Artifact 等结构化信息协作，不默认共享完整模型消息列表。
+关键约束：
+- Project 是跨 Conversation 的协作边界；Conversation 是 Work 的唯一归属边界。
+- Work 可以关联 Project，但不因此转移 Owner Conversation 或自动共享私人执行上下文。
+- Space 是长期文件归属与访问边界；Work 不拥有 Space 文件。
+- Sandbox 可以销毁；已写入 Space 的文件必须继续存在。
+- 一个 Work 可以跨多个 Execution；Execution 不等于 Work。
+- 后台 Shell Process 是运行时进程，不自动成为后台 Work。
+- Agent 的委派目标来自显式绑定和授权，不因 Agent 可见就自动可调用。
 
-详细依据：[领域模型总览](./product-design/domain-model.md)、[Agent Domain](./product-design/agent-domain.md)、[Plan Domain](./product-design/plan-domain.md)。
+详细依据：[领域模型总览](./product-design/domain-model.md)、[Agent Domain](./product-design/agent-domain.md)、[Work / Plan Domain](./product-design/plan-domain.md)、[Space / Workspace / Storage](./product-design/space-workspace-storage-design.md)。
 
 ## 4. 已确认决策
 
-以下决策来自产品决策记录和本项目讨论，作为后续设计基线。若详细文档尚未同步，应补充到对应文档和 Decision Log。
-
 ### 4.1 产品与 Agent
 
-| 主题 | 已确认决策 |
+| 主题 | 当前基线 |
 |---|---|
-| 核心客户 | Enterprise |
-| 主要入口 | Agent |
-| DAG 定位 | Hybrid：Agent 目标导向规划 + Workflow/DAG 确定性执行 |
-| 核心体验 | Agent、Collaboration、Artifact；Work 是连接枢纽 |
-| MVP 原则 | 聚焦核心闭环，同时预留长期扩展点 |
-| Agent 所有权 | Shared 使用模型，支持 Personal 与 Organization Owner |
-| Agent 与 Work | Agent Definition 可复用，实际执行 Work-scoped |
-| Agent 创建入口 | Studio 与自然语言会话 both |
-| Agent Version | Manual Upgrade |
-| Space 创建 Agent 默认 Owner | Personal |
-| Agent Memory | Scoped |
-| Agent Identity | Hybrid：Agent 独立身份，同时明确本次执行代表的授权主体 |
-| 委派发现 | 显式配置 Delegation Binding，不要求 Agent 动态发现子 Agent |
-| 委派权限 | 每次实际委派执行重新评估权限 |
+| 产品定位 | Personal Agent 体验，具备企业协作、安全与治理能力 |
+| 主要入口 | Agent / Conversation |
+| Agent 组织 | 每个用户有默认 Primary / Personal Agent，可创建多个独立专业 Agent |
+| 专业 Agent | 有自己的身份、Conversation 和 Memory；可直接使用或由 Primary Agent 调用 |
+| Agent 所有权 | 支持 Personal Owner 与 Organization Owner |
+| Agent Version | Manual Upgrade；Published Version 不可变 |
+| 委派目标 | 显式 Delegation Binding；不要求运行时动态发现未知 Agent |
+| Agent 调用 | 默认需要授权；每次委派重新评估权限 |
+| Agent 与 Work | Agent Definition 可复用；实际执行绑定到具体 Work / Execution |
 
-### 4.2 Conversation、Work 与执行上下文
+### 4.2 Conversation、Work 与 Execution
 
-| 主题 | 已确认决策 |
+| 主题 | 当前基线 |
 |---|---|
 | Conversation 与 Work | 一个 Conversation 可以有多个 Work，也可以只有普通聊天 |
-| 普通聊天 | 不要求创建 Work、Objective 或 Plan |
-| 用户打断 | 用户可以直接打断当前执行并输入新消息；不引入复杂消息分类体系 |
-| 暂停提醒 | 必要时由 Runtime 给出简单暂停/状态提醒，Agent 根据上下文理解用户意图 |
-| History 与 Execution Context | 两份独立数据，开始时内容可相近，之后独立演化 |
-| History 用途 | 展示完整产品历史，并在需要时按需 Recall |
-| Execution Context 用途 | 作为模型实际连续使用、压缩和恢复的上下文 |
-| History 注入 | 不把完整 History 每轮重建成 Prompt |
-| Work Goal | 仅在相关 Work 存在时提供结构化目标，不制造全局 Current Objective |
-| Prompt / Tool 更新 | 新执行请求使用当前有效配置；不为 Prompt 或 Tool 修改设计 Session Migration |
-| 工具权限 | 在具体工具/危险操作执行时检查权限；不依赖 Prompt 自我约束 |
+| Work 创建 | Agent 根据任务持续性、复杂度、阻塞/恢复和验收需求决定；用户可调整 |
+| Work 归属 | 每个 Work 必须且只能归属一个 Owner Conversation |
+| Project 关联 | Work 可关联 Project，但不改变 Owner Conversation 或自动改变权限 |
+| Work 生命周期 | Work 可跨多个 Execution；Execution 结束不代表 Work 完成 |
+| 用户打断 | 当前执行默认被打断/调整；不自动并行创建另一项工作 |
+| 后台 Work | Agent 可将长程工作转入后台；用户也可从一开始启动独立后台 Agent Execution |
+| Shell Process | 普通后台命令属于 Sandbox / Process Runtime，不等同于后台 Work |
+| History / Context | 用户可见历史与模型执行上下文分离；按需 Recall，不每轮重建完整 Prompt |
 
-### 4.3 Plan、Todo 与 Context Compression
+### 4.3 Work、Task、Todo 与 Verification
 
-| 主题 | 已确认决策 |
+| 主题 | 当前基线 |
 |---|---|
-| Plan | 长期业务任务规划与状态管理能力，不等于 Todo |
-| Todo | Agent 自己维护的轻量执行提醒清单，不是第二套长期记忆 |
-| Todo 状态 | 由 Agent 通过 Todo 工具维护，Runtime 不替 Agent 判断业务完成或自动改状态 |
-| Todo 结束前提醒 | 每次 Execution 准备正常结束时检查；仍有未完成项则提醒 Agent 一次 |
-| Todo 提醒语义 | 提醒不是强制门控；Agent 可以继续，也可以说明阻塞后结束 |
-| Todo 恢复 | 未结束 Execution 在后续执行中恢复时，入口读取当前 Todo 并提醒一次 |
-| Todo 压缩 | Todo 状态独立保存，不参与 Context Compression |
-| 压缩边界 | 保护完整交互单元、工具批次和未消费工具结果 |
-| Provider Prompt Cache | 性能/成本优化，不是正确性或恢复依据 |
-| Context Epoch | 先用轻量压缩代次和来源记录，不建设复杂独立服务 |
+| Work | 持续业务目标及其任务/计划状态；不强制独立 Work Run / Plan 层 |
+| Task | Work 中可跟踪的工作项；简单任务不必拆分 |
+| Todo | Agent 的轻量提醒，不是第二套任务管理系统，也不等于 Task |
+| Todo 持久化 | 独立保存，不随 Context Compression 丢失 |
+| Todo 提醒 | Execution 正常结束前和未完成 Execution 恢复时提醒一次；提醒不是强制门控 |
+| Replanning | Agent 可在用户目标、约束、权限和验收要求内调整未完成任务 |
+| Verification | Agent 完成声明不自动等于完成；按风险要求证据、自动验证或人工确认 |
 
-Plan/Todo 的领域边界见 [Plan Domain](./product-design/plan-domain.md) 与 [Context Compression Implementation Review](./CONTEXT-COMPRESSION-IMPLEMENTATION-REVIEW.md)。
+### 4.4 Space、Workspace 与 Storage
+
+| 主题 | 当前基线 |
+|---|---|
+| 用户空间 | Personal Space 与 Project Space |
+| 文件体验 | 普通目录/文件管理；用户不需要理解 Artifact |
+| Workspace | 访问 Space 文件的工作能力，不是 Worker 本机目录 |
+| Storage | 独立持久化文件系统元数据与内容；Worker 本地盘仅作缓存/临时盘 |
+| Sandbox | 隔离执行环境，可销毁重建；只挂载授权 Space 目录 |
+| MVP 并发 | 同一 Space 单写、多读；不实现完整 Working Copy / Change Set / Merge |
+| 多节点 | 多 Worker 访问同一持久化数据；写入协调必须跨节点 |
+| 技术选型 | JuiceFS + S3 兼容存储优先验证，尚未最终确认 |
+| 故障安全 | 无法确认旧写入者已隔离时，不转移写入权 |
+
+
 
 ## 5. 设计状态与待决问题
 
@@ -188,15 +181,15 @@ Plan/Todo 的领域边界见 [Plan Domain](./product-design/plan-domain.md) 与 
 | 跨领域 Domain Model | Proposed | 评审 Work / Work Run / Conversation / Space 关系 |
 | Execution Model | 修订草案；代码已有较多基础设施 | 完成协议评审、对照代码和生产一致性验证 |
 | Execution Architecture | 有具体实施架构与 E0–E9 顺序 | 按阶段实施并完成集成验证 |
-| Plan Domain | Proposed；部分核心原则已确认 | 继续确认 Work Run、Task、Verification 细节 |
-| Plan Runtime Integration | Proposed；若干决策已确认 | 先冻结集成契约，再建设 Coordinator |
-| Plan Persistence | Proposed | 评审事务边界、索引与恢复协议 |
+| Work / Task Domain | 产品边界已确认；简化模型为当前基线 | 验证最小字段、状态和 UI 呈现，不提前建设多层 Plan 对象 |
+| Advanced Plan Runtime | Deferred / Needs Re-evaluation | 仅在复杂并行、审计或业务重试需要时重新评估 Coordinator、Attempt、Outbox 等机制 |
+| Plan Persistence | Deferred | 不按旧 Work Run / Plan Version / Task Attempt 方案直接建设独立持久化层 |
 | Conversation / Work / Context Session Resolution | 讨论已形成方向，但完整规则尚未定稿 | 单独形成正式设计，尤其是多 Work、多 Agent 和 Fork |
 | Context Compression | 有专项设计和实现审查 | 按优先级修正 Token Budget、归档可靠性等问题 |
 | Todo | 提醒规则已确认，当前实现仍需调整 | 最小改造结束前提醒与恢复入口 |
 | Multi-Agent | 有缺失分析与模式设计 | 定义 MVP 委派范围和结构化协作上下文 |
 | Skill / Capability | 有既有 Skill、Tool、MCP 与 Sandbox 实现 | 形成统一能力装配、授权和执行边界设计 |
-| Collaboration / Artifact / Interaction | 领域方向已有概念，详细模型未完成 | 补充 MVP 交互和数据契约 |
+| Space & File Management | 产品边界已确认；存储方案待验证 | 定义目录操作、权限、配额、恢复和多节点协议 |
 | Product UX / Workbench | 仅有部分历史设计和讨论 | 形成当前目标产品的端到端体验规格 |
 
 ### 5.3 必须继续解决的架构问题
@@ -269,11 +262,11 @@ Providers
 | 用户可见完整消息历史 | History / Conversation Store | Execution Checkpoint |
 | 模型当前连续上下文 | Context Session / Execution Checkpoint | 产品 History |
 | Work 目标与业务状态 | Work Domain | Chat Message / Execution 状态 |
-| Plan / Task 结构和业务状态 | Plan Domain / Task State Coordinator | Todo / Execution Step |
+| Work / Task 结构和业务状态 | Work Domain | Todo Reminder / Execution Step |
 | Agent 配置与版本 | Agent Domain | 某次 Execution 的临时 Prompt |
 | 技术执行状态与恢复位置 | Execution Domain | Plan Task 或 Celery 状态 |
 | 外部工具副作用意图与结果 | ToolInvocation Ledger + 外部系统核对 | 普通 ToolMessage |
-| 产物与版本 | Artifact Domain | 聊天文本或临时 Sandbox 文件 |
+| 长期文件与目录 | Space Storage | Worker 本地盘或临时 Sandbox 文件 |
 | 有效权限 | Identity / Access / Policy Runtime | Prompt、Skill 描述或 Agent 自述 |
 
 ### 6.3 Invocation Input 与上下文装配
@@ -391,7 +384,7 @@ InvocationInput
 - Outbox / Inbox 可在重复投递下幂等处理。
 - Plan Version 激活和部分 Task 协调可恢复。
 
-### Phase 3 — Agent Runtime 与 Plan / Execution 集成
+### Phase 3 — Agent Runtime 与 Work / Execution 集成
 
 目标：Agent 能围绕持久化 Plan 执行工作，并可靠地报告进度。
 
@@ -493,10 +486,10 @@ InvocationInput
 | Agent Collaboration | 更丰富的 Agent 角色、协作对话、交叉验证、Judge / Supervisor | 先显式委派和结构化共享，不做无限自主群聊 |
 | Advanced Workflow / DAG | 动态 DAG、循环、复杂 Join、可视化编排和 Human Gate | Agent 规划与确定性 Workflow 协同 |
 | Public / Organization Capability Marketplace | Skill、Tool、Agent、Workflow 的发布、发现、版本和治理 | 当前先统一能力契约与授权边界 |
-| Workbench & Multimodal Agent | 丰富工作台、多模态输入输出、交互式 Artifact | 先保证基础 Conversation、Work 和 Artifact 关系 |
+| Workbench & Multimodal Agent | 丰富工作台、多模态输入输出、交互式成果管理 | 先保证基础 Conversation、Work 和 Space 文件体验 |
 | Sandbox Providers | Docker 之外的容器集群、K8s、VM 等 Provider | Resource / Provider 抽象预留，MVP 不做多 Provider |
 | Enterprise Governance | 更细粒度 Policy、成本配额、审计、合规、数据边界 | MVP 先做好主体、资源、权限和审计基础 |
-| Artifact Collaboration | 实时协作编辑、高级审阅、版本比较和知识关联 | 先完成 Artifact 归档、版本和访问控制 |
+| Space / File Collaboration | Working Copy、文件版本、Diff / Merge、实时协同编辑和高级审阅 | MVP 先 Space 单写多读；未来按真实需求演进 |
 | Memory & Context | 更丰富的跨 Work Recall、Scoped Memory、上下文策略 | 访问控制先于检索，History 与模型上下文分离 |
 
 ## 10. 不建议在 MVP 提前建设的复杂度
@@ -524,9 +517,9 @@ InvocationInput
 | [Agent Domain](./product-design/agent-domain.md) | Agent 身份、所有权、能力、记忆、参与和委派 | Design Baseline |
 | [Execution Model Proposal](../EXECUTION-MODEL-PROPOSAL.md) | Execution 对象模型和恢复协议 | 修订草案 |
 | [Execution Architecture](../EXECUTION-ARCHITECTURE.md) | Execution 技术模块落位与实施顺序 | 实施架构 |
-| [Plan Domain](./product-design/plan-domain.md) | Work Plan、Task、Verification | Proposed |
-| [Plan Runtime Integration](./product-design/plan-runtime-integration.md) | Task Attempt、Coordinator、Recovery | Proposed |
-| [Plan Persistence](./product-design/plan-persistence-transaction-design.md) | Collection、事务、Outbox / Inbox | Proposed |
+| [Work / Plan Domain](./product-design/plan-domain.md) | Work、Task、Todo、Verification 与 Execution 边界 | Product Baseline（简化模型） |
+| [Advanced Plan Runtime Proposal](./product-design/plan-runtime-integration.md) | Task Revision / Attempt、Coordinator、Outbox 与复杂恢复 | Deferred / Historical Proposal |
+| [Plan Persistence](./product-design/plan-persistence-transaction-design.md) | 旧版多层 Plan 持久化与事务方案 | Deferred / Re-evaluate |
 | [Execution / Plan Gap Analysis](./product-design/execution-plan-gap-analysis.md) | 现有代码复用、迁移风险和顺序 | Review |
 | [Conversation Context Compression](./CONVERSATION-CONTEXT-COMPRESSION.md) | History / Execution Context、压缩和 Session 原则 | 设计基线 |
 | [Compression Implementation Review](./CONTEXT-COMPRESSION-IMPLEMENTATION-REVIEW.md) | 当前压缩实现问题与修正顺序 | 实现审查 |
