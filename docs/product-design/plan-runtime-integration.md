@@ -1,6 +1,8 @@
 # Advanced Plan Runtime Persistence & Recovery Proposal (Historical Design v1)
 
-> 状态：**Deferred / Needs Re-evaluation（非 MVP 实施基线）**\n>\n> **基线变更（2026-12-03）：** 当前 Work / Task 产品模型已简化。MVP 不要求 Work Run、Work Plan、Plan Version、Task Revision、Task Attempt、Task State Coordinator、Plan Outbox / Inbox 成套对象。本文详细协议保留为未来在复杂并行、审计和业务重试场景下的候选方案；不得直接作为 MVP 的建模或实现要求。当前产品语义以 [Work、Plan 与 Task 领域设计](./plan-domain.md) 为准。
+> 状态：**Deferred / Needs Re-evaluation（非 MVP 实施基线）**
+>
+> **基线变更（2026-12-03）：** 当前 Work / Task 产品模型已简化。MVP 不要求 Work Run、Work Plan、Plan Version、Task Revision、Task Attempt、Task State Coordinator、Plan Outbox / Inbox 成套对象。本文详细协议保留为未来在复杂并行、审计和业务重试场景下的候选方案；不得直接作为 MVP 的建模或实现要求。当前产品语义以 [Work、Plan 与 Task 领域设计](./plan-domain.md) 为准。
 >
 > 适用分支：`feature/execution-model`
 >
