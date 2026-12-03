@@ -1,10 +1,31 @@
-# 多 Agent 协作：缺失分析与设计
+# 多 Agent 协作：历史方案与重新评估记录
 
-> 状态：设计基线（评审稿）。本文回答三个问题：当前平台离"多 agent 协作"缺什么；
-> 主流方案怎么做；我们按什么路线补齐。所有设计均标注复用的现有机制（file:line）
-> 与需要新增的接触点，作为后续实施的单一事实源。
+> **状态：Historical Technical Proposal / Re-evaluation Required（历史技术提案）**
+>
+> 本文主要基于旧版 Workflow / Task / task-level workspace 模型分析多 Agent 协作。当前 Agent 产品与领域模型已调整，本文不再是多 Agent 产品设计或实施的单一事实源。
+>
+> 当前产品边界以 `docs/product-design/agent-domain.md`、`domain-model.md`、`plan-domain.md` 为准。本文中的 Workflow DAG 范式、旧 Task API、Task 级 Workspace、Agent Node 配置和实施优先级均需重新评估。
+>
+> 可保留本文作为旧系统能力盘点和业界协作模式调研材料；不得直接把其中 P0/P1/P2/P3 或旧架构接缝视为当前 MVP 计划。
 
----
+## 当前产品模型约束（2026-12-03）
+
+- 每个用户拥有默认 Primary / Personal Agent，并可创建多个独立专业 Agent。
+- 专业 Agent 有自己的身份、Conversation 和 Memory；可以被用户直接使用，也可以由 Primary Agent 在授权范围内调用。
+- Agent 所有权、可见范围、发布者、执行者和调用授权需要分开表达。
+- Delegation Binding 是配置关系；Delegation 是运行时行为。MVP 不要求 Agent 动态发现未知 Agent。
+- Agent 间调用默认需要授权，并受调用范围、预算、并发、委派深度和循环检测约束。
+- Work 唯一归属 Owner Conversation；调用哪个 Agent、是否创建子 Execution，都不会自动改变 Work 的归属。
+- 子 Agent 可以拥有独立 Execution 和上下文，但不因此自动创建或共享一个 Work。
+- Agent / Work 需要访问长期文件时，通过 Personal Space / Project Space 和授权 Workspace 访问；不使用旧的 Task 级共享 Workspace 作为产品模型。
+- 高级 DAG、并行竞争、迭代辩论和复杂 Agent Team 属于后续能力，不是 MVP 的默认协作架构。
+
+## 本文使用方式
+
+1. 第一节的代码现状属于撰写时的历史快照，路径、行号和能力状态必须在实施前重新核验。
+2. 第二节的行业研究可作为模式调研入口，但引用和竞品能力需按当前时间重新核验。
+3. 第三节之后的 chat / workflow 双模式矩阵和 P0–P3 路线只代表旧方案，不构成当前决策。
+4. 重新设计时应先定义用户如何选择/授权专业 Agent、Primary Agent 如何委派、结果如何回传和呈现，再决定是否需要 DAG 或新的 Runtime 对象。
 
 ## 一、现状盘点（协作视角）
 
