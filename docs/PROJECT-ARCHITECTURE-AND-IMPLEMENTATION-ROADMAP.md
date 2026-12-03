@@ -5,6 +5,9 @@
 > 适用分支：`feature/execution-model`
 >
 > 本文是项目级导航与实施路线图，不取代各领域详细设计，也不表示本文列出的目标能力已经实现。文中严格区分已确认决策、推荐方案、待决问题、暂缓实现和当前代码现状。
+>
+> **基线变更提示（2026-12-03）：** 本文仍包含此前以 Enterprise Work Coordination、Artifact 交付和 Workspace 抽象为基础的产品路线内容，尚未完成整体重写。产品定位以 [Personal Agent 产品战略](./product-design/product-strategy.md) 为准；Personal / Project Space、Workspace、Storage、Sandbox 的当前目标设计以 [Space / Workspace / Storage 设计](./product-design/space-workspace-storage-design.md) 为准。本文中的 Artifact 并发工作副本、Change Set 等内容不属于当前 MVP 文件方案。涉及产品范围或文件架构时，不应单独引用本文作为最新决策依据。
+>
 
 ## 1. 本文目的与使用方式
 
