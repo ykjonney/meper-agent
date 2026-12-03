@@ -2,156 +2,162 @@
 
 > 状态：**Baseline（持续细化）**
 >
-> 日期：2026-11-23
+> 日期：2026-12-03
 >
-> 本文记录当前产品讨论中已经形成的战略基线。它是后续领域设计的约束来源；尚未确认的细节不应被当作既定事实。
+> 本文记录当前产品方向。已确认决策与待验证方案以 `docs/product-design/decision-log.md` 为准；本文描述目标产品，不代表相关能力已经在当前代码中实现。
 
 ## 1. 产品定位
 
-**Enterprise Intelligent Work Coordination Platform（企业智能工作协调平台）**
+**Personal Agent 产品体验，具备企业级协作、安全与治理能力。**
 
-平台让企业员工、AI Agent 与企业业务能力共同参与工作，完成沟通、协作、决策、执行与交付。
+产品首先是用户可以长期使用的 Personal Agent：用户通过自然语言与 Agent 交流、委托任务、管理个人工作，并在需要时将工作带入 Project，与其他成员和 Agent 协作。
 
-产品不是单纯的 Agent Platform，也不是 Slack、Jira、Agent Builder 与 Workflow Engine 的功能拼装。核心价值是打通完整工作链路：
+企业能力不是另一个独立产品，也不是把产品改造成传统工作流/项目管理平台，而是为个人 Agent 在企业环境中提供身份、权限、共享空间、安全、审计、治理和协作能力。
 
-`Discussion → AI Understanding → Work Planning → Collaborative Execution → Deliverables & Decisions`
+核心体验是：
 
-讨论是工作协调的入口和上下文，不是产品的最终目的。Agent 不只是后台执行引擎，而是可以被使用、被分配工作、参与协作并受企业治理的工作参与者。
+`User ↔ Personal Agent → Personal Space / Project Space → Work → Result`
 
-## 2. 核心客户与产品入口
+用户可以从普通对话开始；只有任务确实需要持续计划、执行、恢复或验收时，才建立 Work。Agent 是主要交互入口，空间承载长期文件和协作上下文。
 
-- **核心客户：Enterprise。**
-- **主要入口：Agent。** 用户可以通过 Agent 发起工作、委托任务、获得分析与协调支持；Agent 也可以进入团队协作场景。
-- **DAG 定位：Hybrid。** 平台同时支持 Agent 面向目标进行规划，也支持确定性 Workflow/DAG 承担可复用、可验证的流程控制。Agent 负责目标导向的理解与规划，Workflow 负责明确的流程执行；两者协作而不是互相取代。
+## 2. 核心用户与产品入口
 
-## 3. 用户可感知的三项核心能力
+- **核心体验对象：个人用户及其 Personal Agent。**
+- **核心商业/部署环境：企业环境。** 因此必须支持组织身份、权限、数据隔离、审计和治理。
+- **主要入口：Agent / Conversation。** 用户不需要先创建 Project、Workflow 或 Work 才能开始使用 Agent。
+- **空间入口：Personal Space 与 Project Space。** Space 是用户和 Agent 长期工作的文件空间。
+- **执行方式：Agent 自主规划 + Runtime 可靠执行。** 需要确定性、可复用流程时使用 Workflow/DAG；不把所有普通任务都强制转换为 DAG。
 
-### 3.1 Agent 能力
+## 3. 核心产品能力
 
-用户能够创建、配置、管理、组合和使用 Agent。Agent 能理解目标、规划工作、调用被授权的能力、执行 Work，并在需要时向人请求澄清、授权或审批。
+### 3.1 Personal Agent
 
-Agent 可以承担 Assistant、Analyst、Coordinator、Executor、Specialist 等参与职责。这些是 Agent 在具体工作上下文中的角色或参与模式，不是必须固化为平台级类型枚举的五种 Agent 类别。
+每个用户有默认 Primary / Personal Agent，也可以创建多个独立专业 Agent。专业 Agent 有自己的身份、Conversation 和 Memory；用户可以直接使用，也可以授权 Primary Agent 调用。
 
-### 3.2 协作能力
+Agent 应能够：
+- 理解自然语言目标和当前上下文。
+- 在权限范围内使用 Skills、Tools、Connectors 和 Sandbox。
+- 根据任务需要决定是否创建 Work、制定计划或委派专业 Agent。
+- 在长程任务中持续推进、报告关键进展，并在受阻或需要授权时请求用户介入。
+- 将需要长期保存的文件明确写入用户有权访问的 Space。
 
-员工与 Agent 围绕共同目标和上下文进行讨论、协调、分工、提案和决策。Agent 可以被提及、被分配工作，也可以在明确订阅和治理规则下主动提供进展或发现问题。
+Agent 间调用默认需要授权。平台提供治理和约束，Agent 在授权范围内决定如何完成目标。
 
-协作能力不以复制完整企业即时通讯产品为目标。MVP 不建设完整的视频会议、语音和实时通讯套件。
+### 3.2 Personal / Project Space
 
-### 3.3 产物管理能力
+Space 是用户和 Agent 长期工作的地方，产品体验类似一个可浏览、可管理的文件目录。
 
-工作结果需要成为可组织、可共享、可审阅、可迭代和可交付的 Artifact，而不是散落在聊天记录或执行日志中。Artifact 应有明确归属、访问权限和生命周期；版本、审阅、协作编辑等能力按路线图逐步演进。
+- **Personal Space**：个人长期文件空间，默认仅用户及授权 Agent 可访问。
+- **Project Space**：项目成员与授权 Agent 共享的长期文件空间。
+- 用户可以上传、下载、浏览、预览、创建、编辑、移动和删除文件。
+- 多个 Conversation / Work 可以在权限允许时继续使用同一 Space 文件。
+- Project Space 不意味着共享各 Conversation 的私人历史、Work 执行过程或 Agent 内部上下文。
 
-### 3.4 三者的闭环关系
+用户不需要理解 Artifact、Blob 或 Git 才能管理文件。Artifact 可作为未来交付、发布、版本化和审阅能力的产品抽象，不是 MVP 文件空间的前提。
 
-- Agent：承担工作、规划与执行。
-- Collaboration：推动工作沟通、协调、分工和决策。
-- Artifact：承载工作成果、共享与交付。
+### 3.3 Work 与 Execution
 
-**Work 是连接三者的枢纽：Agent 执行 Work；协作推动 Work；Work 产生 Artifact。**
+Work 表达一个需要持续推进的业务目标、计划、责任和验收要求；Execution 表达一次实际运行。
 
-## 4. 核心产品原则
+- 简单即时任务可以直接在 Conversation 中完成，不强制创建 Work。
+- Work 可以跨多个 Execution 延续。
+- Execution 结束不必然代表 Work 完成。
+- Work 有唯一 Owner Conversation；Project 关联不会改变 Work 的归属，也不会自动共享其执行状态。
+- Agent 可以在目标、授权和安全边界内调整执行计划。
+- Todo 是对未完成事项的轻量提醒，不另建一套与 Plan 重复的任务系统。
+- 后台 Work 与后台 Shell Process 是不同概念：前者是产品层持续工作，后者是运行时进程管理。
 
-1. **人和 Agent 都是工作参与者。** Agent 具有独立身份；具体执行时还必须明确其代表自身、用户还是组织，以及对应授权。
-2. **Work 不等于 Message。** 消息可以触发 Work 创建，但 Message、Proposal、Decision、Work 和 Assignment 是不同业务对象。
-3. **AI 输出不自动成为团队事实。** AI Summary 是总结，Proposal 是建议，Decision 是经授权成员确认的决策。
-4. **执行与授权分离。** Agent 引用了某项 Skill 或 Tool，不代表它天然拥有执行该能力的权限；权限应在运行时按主体、资源和策略检查。
-5. **上下文与记忆按作用域隔离。** 不同用户、Project、Space、Work 的上下文不能无条件混合；检索前必须执行访问控制。
-6. **可靠执行是平台基础能力。** Work 执行需要可观测、可审计、可暂停、可恢复，而不是依赖一个长期存活的 Agent 进程。
-7. **MVP 聚焦闭环，但不封死演进。** 暂不实现不等于产品不做；MVP 应为高级能力预留合理扩展点，避免提前建设复杂抽象。
+### 3.4 企业协作与治理
 
-## 5. 核心业务对象概览
+企业能力用于安全地连接个人 Agent、Project 和组织资源：
+- Organization / Project 成员身份与访问控制。
+- Project Space 共享及成员/Agent 授权。
+- Agent 委派和工具调用的权限检查。
+- 高风险操作的审批与操作记录。
+- 执行恢复、审计、可观测性、配额和策略约束。
 
-以下是当前领域模型的概念边界，具体属性、状态机和关系将在领域文档中进一步定义。
+权限不能由 Prompt 或 Agent 自我声明决定；每次资源访问和工具执行都由 Runtime 按主体、资源和策略重新检查。
 
-| 对象 | 主要职责 |
+## 4. 产品原则
+
+1. **Personal Agent 优先。** 不要求用户先进入复杂的项目管理或工作流界面。
+2. **Chat-first，但不把一切都塞进聊天。** Conversation 是入口和交流历史；Work、Space 文件和执行详情有各自的边界。
+3. **Space 是长期工作空间。** 用户和 Agent 可以持续访问和维护其中的文件。
+4. **简单任务保持简单。** 不为每条消息创建 Work、Plan、Artifact 或 Execution 业务对象。
+5. **产品概念优先于技术概念。** 用户不需要理解 Sandbox、Storage Provider、Git 或 Artifact 才能完成常见文件操作。
+6. **权限与关联分离。** 关联 Project、提及 Agent 或引用文件不自动授予访问权限。
+7. **可靠执行。** 长程 Work 需要可观测、可恢复和可审计；Sandbox 可销毁，Space 数据必须持久。
+8. **MVP 聚焦但不封死演进。** 暂不实现不等于产品不做；保留高级协作、版本、市场、多 Agent 和更多 Sandbox Provider 的扩展空间。
+
+## 5. 核心对象边界
+
+| 对象 | 职责 |
 |---|---|
-| Organization | 企业租户、安全与治理边界 |
-| Team | 企业中相对稳定的组织或团队结构 |
-| Project | 围绕长期目标组织上下文、成员、Work 与成果 |
-| Collaboration Space | 人与 Agent 围绕主题讨论、协调和决策的场所 |
-| Work | 有目标、负责人、执行过程和交付标准的工作对象 |
-| Work Run | Work 的一次实际执行记录 |
-| Interaction | 执行过程中需要人补充信息、授权、审批或确认的交互 |
-| Agent | 具有稳定身份、所有权、版本和能力配置的工作参与者 |
-| Artifact | 可管理、共享、审阅和交付的工作成果 |
-| Message / Thread | 协作讨论记录 |
-| Proposal | 成员或 Agent 提出的建议 |
-| Decision | 经授权人员确认的团队决策 |
-| Assignment | Work 的负责人、执行者和参与者分配 |
-| Activity | 协作与工作过程中的活动事件 |
+| User / Organization | 用户身份、企业租户和治理边界 |
+| Agent | 具有独立身份、配置、能力和记忆的智能助手 |
+| Conversation | 用户与 Agent 的交互历史；Work 的唯一归属边界 |
+| Personal Space | 用户长期文件空间 |
+| Project | 跨 Conversation 的项目协作边界 |
+| Project Space | 项目成员和授权 Agent 共享的长期文件空间 |
+| Work | 持续目标、计划、责任和验收 |
+| Execution | 一次实际运行及其事件、Checkpoint 和恢复事实 |
+| Sandbox | 隔离执行环境，可销毁和重建 |
+| Workspace | 访问 Space 文件的工作能力/接口 |
+| Storage | Space 文件与目录的持久化基础设施 |
+| Skill / Tool / Connector | Agent 可使用的能力及其授权入口 |
+| Memory | 按 Personal / Project 等作用域管理的长期知识 |
 
-对象之间不是严格的单根树形层级。例如，一个 Project 可以关联多个 Space 和 Work；一个 Work 也可能在多个 Space 中被讨论或由多个团队参与。应通过显式关系表达关联，而不是强行规定唯一父子容器。
+这些对象不构成单一树形结构。Project 是共享边界，Conversation 是 Work 归属边界，Execution 是运行边界，Space 是长期文件边界。
 
-## 6. Workspace 概念方向
+## 6. MVP 核心闭环
 
-当前区分三种工作环境：
+MVP 优先验证用户能否持续使用 Personal Agent，并让 Agent 在授权范围内完成工作、保存结果和进入项目协作。
 
-- **Personal Workspace**：个人委托、管理个人 Work、处理待响应 Interaction、管理个人可访问的 Agent 和 Artifact；无需先创建 Project 或 Space 就能开始一项工作。
-- **Collaboration Space**：围绕某个主题进行讨论、协调、分工和决策；可为临时或持久场所。
-- **Project Workspace**：围绕长期目标组织项目背景、成员、Agent、多个 Space、Work、决策和成果。
+### 必须覆盖
 
-三者不是互斥的产品孤岛，也不应被设计成僵硬的树形父子关系。Work、Artifact、Membership 和访问控制关系负责连接这些工作环境。
+- Primary / Personal Agent 与基础专业 Agent 使用。
+- Conversation 连续交互和上下文管理。
+- 简单任务直接完成；必要时创建 Work 和执行计划。
+- Work 与 Execution 的基本生命周期、关键进度、阻塞和恢复。
+- Personal Space / Project Space 的目录和文件管理。
+- Agent 在 Sandbox 中访问被授权的 Space 文件。
+- 多节点共享持久化存储的基础能力，Worker 本地盘不作为唯一数据来源。
+- 基础成员权限、工具授权、必要审批和操作记录。
+- Project Memory 的提议、审核、版本和持久化机制。
 
-## 7. MVP 目标与边界
+### MVP 暂缓，但保留扩展点
 
-### 7.1 MVP 要验证的核心闭环
+- 多人/多 Agent 独立 Working Copy、Base Version、Change Set、Diff / Merge。
+- 同一 Space 内多写入者并发修改。
+- 实时协同编辑和高级文件审阅。
+- 完整 Git 工作流产品化。
+- 公共插件/Skill/Agent 市场。
+- 高级 DAG、复杂 Workflow 编排和多 Agent 群体协作。
+- Kubernetes、VM、物理机等更多 Sandbox Provider。
+- 丰富的多模态工作台和高级企业治理。
 
-一个团队围绕明确目标协作，Agent 理解上下文并协助协调工作；人和 Agent 共同执行，最终形成可交付成果。
+暂缓不代表产品不做。MVP 的文件并发策略以 Space 单写、多读为基础，避免提前建设完整版本冲突体系。
 
-### 7.2 MVP 必须覆盖的能力
+## 7. 长期演进原则
 
-- Organization 与基础成员/权限边界。
-- 基础 Project 和 Collaboration Space。
-- 讨论基础：Message、Thread、文件或 Artifact 引用。
-- Agent Participation、@Agent 和受控的主动总结。
-- AI Coordination：总结、行动项提取、Proposal 生成。
-- Decision 确认与记录。
-- Work 创建、关联、分配与执行。
-- Artifact 共享、基础版本与预览。
-- 执行持久化、恢复、审计与基础可观测性。
-- Agent Runtime、Skill/Tool/Knowledge 基础能力。
-- 基础 Workflow Runtime 与 Docker Sandbox。
+后续可以在稳定的 Space / Workspace / Storage 边界上增加：
+- 文件版本历史、回收站、快照和恢复。
+- Working Copy、并发修改、Change Set、Diff / Merge。
+- Git Repository 与 Project Space 的可选关联。
+- Artifact 交付、发布、审阅和成果工作台。
+- 高级 Workflow / DAG、多 Agent 协作。
+- Skill 生命周期和能力市场。
+- 主动服务、Routine、事件触发和通知。
+- 多种 Sandbox Provider 与企业级策略治理。
 
-### 7.3 MVP 暂缓，不等于产品不做
+这些能力应按真实用户需求逐步建设，不应提前成为 MVP 文件管理的前置条件。
 
-- 组织内部 Capability Marketplace：后续 P1。
-- 公共插件/能力市场与生态：后续 P2。
-- 高级 DAG、复杂 Workflow 编排：逐步演进。
-- 完整 Multi-Agent 协作与群体讨论：后续阶段。
-- 更多 Sandbox Provider（K8s、VM、物理机等）：后续阶段。
-- 丰富 Agent Studio、多模态交互：后续阶段。
-- Artifact 实时协作编辑与高级审阅：后续阶段。
-- 企业级高级治理、策略与成本管理：按企业需求演进。
+## 8. 设计状态与文档规则
 
-### 7.4 明确不作为产品目标的方向
+- **Confirmed**：用户已明确确认的产品/领域决策。
+- **Proposed**：当前推荐但仍需验证的方案。
+- **Open**：尚未决策。
+- **Deferred**：明确暂缓到后续阶段，不代表产品不做。
+- **Superseded**：已被后续决策替代，仅保留历史依据。
 
-- 复制完整 Slack/钉钉级即时通讯产品，包括完整视频会议、语音和实时通讯能力。
-- 把所有业务对象都做成聊天消息或把所有工作都限制在会话中。
-- 让 Agent 绕过组织权限，依靠 Prompt 自我约束访问数据。
-- 以无限制自主多 Agent 群聊作为核心产品体验。
-
-## 8. 支撑领域与横向能力
-
-核心产品能力由以下领域支撑：
-
-- **Collaboration Infrastructure**：Conversation、Event、Membership、Context。
-- **Agent & Capability Infrastructure**：Agent Runtime、Skills、Tools、Models、Knowledge。
-- **Work & Workflow Infrastructure**：Work、Assignment、Workflow、DAG。
-- **Execution & Resource Infrastructure**：Sandbox、Scheduler、Persistence、Recovery。
-
-横向企业能力包括 Identity & Access Control、Security、Audit、Observability、Governance、Billing & Quota。
-
-## 9. 设计约束与待细化事项
-
-后续领域设计必须进一步回答：
-
-1. Personal Work 如何转入 Project 或升级为团队协作工作？
-2. Personal Artifact 如何分享给 Space、Project 或其他成员，分享后权限如何变化？
-3. Personal Agent 如何加入 Organization 或 Space，个人所有权与组织使用权如何并存？
-4. Agent 独立身份与代表用户/组织执行时，如何计算有效权限并防止 confused deputy？
-5. Agent Memory Namespace、Context Snapshot 和执行主体之间如何建立可审计的访问边界？
-6. Work、Work Run、Assignment、Interaction 的状态和生命周期如何定义？
-7. Decision 如何与 Proposal、Message、Work 和 Artifact 建立可追溯关系？
-
-这些问题将在相应领域文档中逐项解决，不在本战略基线中提前臆造答案。
+产品决策记录在 [Decision Log](./decision-log.md)。Space、Workspace、Storage、Sandbox 的当前设计以 [Space / Workspace / Storage Design](./space-workspace-storage-design.md) 为准。旧 Artifact 文件与并发协作文档若与其冲突，按历史方案或未来增强能力理解，不作为 MVP 当前约束。
