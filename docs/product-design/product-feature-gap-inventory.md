@@ -63,7 +63,7 @@
 |---|---|---|---|---|
 | GAP-01 | Goal 与长期目标管理 | Partial | Goal 与 Work、Routine 的边界和用户流程 | MVP 候选，待确认 |
 | GAP-02 | 主动服务与 Follow-up | Partial | 触发、频率、打扰控制、授权边界 | 后续优先 |
-| GAP-03 | Automation / Routine | Partial | Trigger 类型、统一 Event System、Routine Run 边界已有提案；生命周期、权限细节与 MVP 范围待评审 | 后续优先，范围待确认 |
+| GAP-03 | Automation / Routine | Partial | Routine-first 配置体验、Trigger 关系、基本生命周期和执行边界已有提案；权限细节与 MVP 范围待评审 | 后续优先，范围待确认 |
 | GAP-04 | Context Management | Partial | 上下文组装、召回、压缩、恢复与预算 | MVP 基础能力 |
 | GAP-05 | Identity / Organization / Membership | Partial | 个人与组织身份、成员生命周期、权限关系 | MVP 基础能力 |
 | GAP-06 | Permission / Approval / Policy / Audit | Partial | 权限矩阵、授权生命周期、策略合并和审计体验 | MVP 基础能力 |
