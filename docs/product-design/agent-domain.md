@@ -45,7 +45,7 @@ Owner 类型：
 - **User Owner**：个人拥有的 Agent。
 - **Organization Owner**：组织拥有的 Agent。
 
-Agent 在 Space 中创建时，默认 Owner 为当前用户；在 Space 中创建、使用或参与，不自动改变 Agent 所有权。
+用户创建的 Agent 默认由该用户拥有；组织创建并明确归属组织的 Agent 由 Organization 拥有。Agent 被 Project / Space 使用或授权，不自动改变 Agent 所有权。
 
 ### 2.3 Ownership, Visibility, Access and Publisher
 
@@ -139,7 +139,7 @@ Agent 类型不应在底层固化为固定枚举。Research、Coding、Review、
 
 ## 5. Agent Memory and Context
 
-**Confirmed：** Agent Memory 采用 Scoped 模型。共享 Agent Definition 不意味着共享所有使用者的私人记忆。
+**Confirmed：** Agent Memory 采用 Scoped 模型。共享 Agent Definition 不意味着共享所有使用者的私人记忆。MVP 只实现 Project Memory；Personal、Space 等其他长期记忆作用域后续扩展。
 
 建议的作用域：
 
