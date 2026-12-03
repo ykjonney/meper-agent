@@ -1,20 +1,10 @@
 # 执行域架构设计（Implementation Architecture）— v2
 
-> 依据：`docs/EXECUTION-MODEL-PROPOSAL.md`（#64 修订草案）+ 2026-11-20 架构审查意见（#64 comment）。
-> 本文将提案的对象模型与协议**落位到本代码库**：模块划分、代码落位、组件交互、现有接缝改造点、PR 切分。
-> 提案是"什么与为什么"，本文是"在哪里与怎么做"。冲突时以提案与审查意见为准。
+> **状态：Historical Technical Proposal / Re-evaluation Required（历史技术提案，重新评估后方可实施）**
 >
-> v2 变更（相对 v1，均来自审查）：
-> ① 事务前提改 fail-closed，新增 E0 阶段（Mongo 单节点 RS + 事务能力检测）；
-> ② fencing 升级为**事务级写冲突**（执行事实事务先碰 Execution 主记录）；
-> ③ Lease 与 Celery visibility_timeout 解耦（短租约参数）；
-> ④ 新增持久化 dispatch_state，扫描协议分三类；
-> ⑤ Chat resume 复用原 Execution（区分四种执行场景）；
-> ⑥ Docker Provider 一期如实声明**无资源侧 fencing**；
-> ⑦ EventWriter 修正 ReturnDocument.AFTER 与 partial unique index；
-> ⑧ 实施顺序采纳 E0–E9。
-
----
+> 本文最初依据旧版 Task / Workflow 模型和 Issue #64 方案编写。当前产品领域基线已调整为 Work 承载持续目标与必要 Task、Conversation 是 Work 的唯一归属边界、Execution 是实际运行边界。本文中的 Task 状态投影和旧 Workflow / TaskService 接缝不能直接作为当前目标架构。
+>
+> 当前领域模型以 `docs/product-design/domain-model.md`、`plan-domain.md` 和 `agent-domain.md` 为准。本文只保留可复用的 Execution Runtime 技术方案；任何实施前都必须重新核对代码和当前领域模型。
 
 ## 1. 总体架构
 
@@ -193,7 +183,7 @@ Docker Provider 一期**不具备资源侧 fencing**：数据库 token 约束不
 ## 6. 其余落地裁定（吸收审查追问）
 
 1. **`committed_step_ids` 捕获语义**：Manifest 提交事务内读取 Step 集合 `status ∈ {succeeded}` 且 `step_seq <= 水位` 的快照写入——捕获时刻 = Manifest 事务的快照读，与提交边界一致；长 Loop 数组增长问题在 E4 评估独立 StepSnapshot 集合。
-2. **Task 投影规则**：Task 用户可见状态 = 该 Task 最新活跃（非终态优先，否则最新终态）Execution 的状态投影，投影在状态迁移事件中刷新。
+2. **业务状态归属（替代旧 Task 投影规则）**：Execution 状态只描述一次运行，不直接决定 Task 或 Work 的业务状态。Task / Work 的状态由 Work 领域逻辑根据 Agent 的业务进展、用户输入、验证结果和阻塞情况显式更新。不得用“最新 Execution 状态”作为 Task / Work 状态的权威投影。Execution Event 可以作为更新业务状态的证据或触发信号，但业务状态迁移必须经过 Work 领域规则。
 3. **Event TTL**：不预设 365d；E2 阶段先无 TTL + 量级观测，保留策略待审计/重放/合规要求明确后定（恢复能力不依赖事件，见 v1 §6.2 不变）。
 4. **Adapter 独立性**：ChatRuntimeAdapter 不依赖 Workflow 切读完成——两者只共享 ExecutionRepository/EventWriter/Lease 原语，切换顺序解耦（对应实施顺序 E6/E7 分开）。
 
@@ -223,3 +213,18 @@ Docker Provider 一期**不具备资源侧 fencing**：数据库 token 约束不
 | 双写期状态漂移 | 对账脚本 nightly CI |
 | Mongo RS 化的存量部署迁移 | E0 提供迁移 runbook（standalone → 单节点 RS 有官方零停机路径）；release 包首次升级窗口说明 |
 | chat 进程内 Worker 与 Celery 行为不一致 | 共用 RuntimeAdapter 接口，进程内 = 本地 Dispatcher 特例 |
+
+
+## 9. 与当前产品领域模型的关系（2026-12-03）
+
+本文的原始对象图和实施切分产生于旧 Task / Workflow 中心模型。重新评估时必须遵循以下约束：
+
+- Work 是持续业务目标和必要 Task 的归属，不是 Runtime 执行容器。
+- 每个 Work 只能归属一个 Owner Conversation；关联 Project 不会自动共享 Work 的执行状态。
+- Execution 是一次实际运行，可服务于 Work，也可服务于不需要 Work 的即时交互。
+- Execution 可以因等待审批、用户中断、后台运行或恢复而结束/重新启动；Work 生命周期独立。
+- Task 是 Work 内可选的工作项，不要求每个用户请求都创建 Task，也不要求独立 Task Attempt / Revision 对象。
+- Agent Delegation / Subagent 的调用关系不自动改变 Work 的 Owner Conversation。
+- 后台 Shell Process 不等同于 Background Agent Execution 或 Background Work。
+
+本文中涉及 MongoDB 事务、Lease / fencing、Execution Event、Checkpoint、ToolInvocation UNKNOWN、ResourceBinding 和 Sandbox 安全边界的技术内容可以作为候选参考，但需要逐项验证其与当前代码、存储方案和运行模型的适配性。本文的 E0–E9 PR 顺序、旧 TaskService 迁移表和字段设计均不构成当前 MVP 承诺。
