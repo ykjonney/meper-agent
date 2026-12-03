@@ -1,6 +1,8 @@
 # Execution Domain ↔ Plan Runtime Gap Analysis
 
-> 状态：**Historical Technical Review / Re-evaluation Required**\n>\n> **基线变更（2026-12-03）：** 本文按旧 Work Run / Plan Version / Task Revision / Task Attempt 方案审查 Execution 代码。当前 MVP 已简化 Work / Task 产品模型，因此本文中的“Build Plan Coordinator / Plan Outbox / Work Run Recovery Coordinator”等建议不再是直接实施要求。Execution 底座复用结论仍有参考价值；任何 Plan 侧新建模块必须先由真实产品需求证明必要性。
+> 状态：**Historical Technical Review / Re-evaluation Required**
+>
+> **基线变更（2026-12-03）：** 本文按旧 Work Run / Plan Version / Task Revision / Task Attempt 方案审查 Execution 代码。当前 MVP 已简化 Work / Task 产品模型，因此本文中的“Build Plan Coordinator / Plan Outbox / Work Run Recovery Coordinator”等建议不再是直接实施要求。Execution 底座复用结论仍有参考价值；任何 Plan 侧新建模块必须先由真实产品需求证明必要性。
 >
 > 审查基线：`feature/execution-model` @ `132a3df4e97e7505b3379fc95ea7a4a0032e25ce`
 >
