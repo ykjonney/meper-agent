@@ -151,13 +151,15 @@
 
 初步建议：MVP 至少需要成果列表、基本预览、归属与权限、可引用和可继续编辑的能力；高级协作编辑后续考虑。
 
-### GAP-05：持久化 Workspace 与 Computer Use
+### GAP-05：持久化 Space、Sandbox 与 Computer Use
 
-**当前设计情况：** 已讨论 Sandbox，但 Workspace 的用户概念和生命周期尚未明确。
+**当前设计情况：** Personal Space / Project Space、Workspace、持久化 Storage 和 Sandbox 的职责已经形成基线，详见 [Space / Workspace / Storage 设计](./space-workspace-storage-design.md)。
 
-需要区分：
-- **Workspace**：用户和 Agent 可以持续访问、检查和接管的工作环境。
-- **Sandbox**：为某次或某类执行提供隔离和资源约束的运行环境。
+当前边界：
+- **Space**：用户可见的长期文件空间，支持用户和 Agent 长期访问、创建、编辑、上传、下载和管理文件。
+- **Workspace**：Agent / Sandbox 访问 Space 文件的工作能力与接口，不是 Worker 本地目录，也不是一次 Execution 的临时目录。
+- **Sandbox**：为执行提供隔离和资源约束的运行环境，可以销毁和重建，不拥有 Space 数据。
+- **Storage**：独立于 Worker 本地盘的持久化存储服务；具体技术组合仍需验证，不能把 JuiceFS + S3 写成已确认选型。
 
 潜在能力：
 - 文件系统、浏览器、终端和项目文件。
@@ -168,13 +170,13 @@
 - 资源生命周期、清理、快照和恢复。
 
 待解决问题：
-- Workspace 是否属于用户、Agent、Project 或 Work？
-- 多个 Agent 是否可以共享同一个 Workspace？如何隔离？
-- Workspace 与 Sandbox 的生命周期如何解耦？
-- MVP 先做云端、Local，还是仅保留统一抽象？
-- 用户接管执行环境需要哪些安全边界？
+- 一个 Space 对应一个文件系统还是多个底层文件系统，如何做租户隔离？
+- JuiceFS + S3 兼容对象存储是否满足目标规模、故障恢复和多节点写入要求？
+- 跨 Worker 的单写多读协调如何实现，如何确保旧写入者真正失去写权限？
+- Workspace 挂载、凭证和目录授权如何与 Sandbox generation 绑定？
+- 用户接管 Sandbox / 浏览器 / 终端需要哪些安全边界？
 
-初步建议：先定义 Workspace 与 Sandbox 的概念边界和资源生命周期，不预设 MVP 必须实现完整云端电脑。
+当前 MVP 方向：独立持久化存储、多个 Worker 访问共享 Space、Sandbox 只挂载授权目录；先采用 Space 单写多读策略，不建设完整 Working Copy / Change Set / Merge。具体存储产品和跨节点 fencing 方案仍需验证。
 
 ### GAP-06：Skill 生命周期、学习与复用
 
@@ -197,9 +199,9 @@
 
 初步建议：先明确 Skill 的定义和生命周期；从任务提炼 Skill、Skill 市场等高级能力后续演进。
 
-### GAP-07：Personal Memory 的用户控制与跨 Agent 共享
+### GAP-07：未来 Personal Memory 的用户控制与跨 Agent 共享
 
-**当前设计情况：** Project Memory 已有较明确设计；Personal Memory 的产品体验与跨 Agent 共享规则仍需补充。
+**当前设计情况：** Project Memory 已有较明确设计；Personal Memory 的产品体验与跨 Agent 共享规则仍需补充。当前 MVP 仅实现 Project Memory，Personal Memory 属于后续能力，不是 MVP 候选。
 
 潜在能力：
 - 用户查看 Agent 记住的信息。
@@ -289,7 +291,7 @@
 - 自然语言创建、配置和使用 Agent。
 - Conversation 与 Work 连续性。
 - 基础 Goal 与 Work 关联。
-- Personal Memory、Project Memory。
+- Project Memory（MVP）；Personal Memory 留待后续阶段。
 - Skills、Tools、Connectors。
 - Artifact 基础管理。
 - 基础 Workspace / Sandbox。
