@@ -21,7 +21,6 @@
 | Conversation & Collaboration Domain | Conversation、Message、Proposal、Decision、Membership | Planned |
 | Work & Workflow Domain | Work、Assignment、Work Run、Interaction、Workflow/DAG | Planned |
 | Artifact / Delivery Domain | 未来成果发布、版本、审阅与交付能力（非 MVP 文件系统前提） | Deferred / Planned |
-| Space / Workspace / Storage | Personal Space、Project Space、挂载、持久化存储和 Sandbox 访问 | Baseline（详见专项设计） |
 | MVP 规格 | 用户流程、功能范围、验收标准与实施切分 | Planned |
 
 ## 当前基线说明
