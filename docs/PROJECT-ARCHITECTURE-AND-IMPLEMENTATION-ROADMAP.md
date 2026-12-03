@@ -551,7 +551,8 @@ InvocationInput
 1. 先评审并冻结关键契约，尤其是 Conversation / Work / Context Session 和 Work / Execution 边界；
 2. 收口 Execution Runtime 的可靠性；
 3. 建设 Work / Task 最小持久化与 Agent Runtime 集成；
-4. 建设 Personal / Project Space 的共享持久化、Workspace Mount 和 Sandbox 授权访问；\n5. 再补齐 Context Session Resolver、Capability Boundary 和企业治理；
+4. 建设 Personal / Project Space 的共享持久化、Workspace Mount 和 Sandbox 授权访问；
+5. 再补齐 Context Session Resolver、Capability Boundary 和企业治理；
 6. 最后通过端到端验证逐步切换旧路径。
 
 **当前状态：全局架构已形成可评审的收口草案，但尚未达到“所有设计完成、可以无条件开始全面实现”的状态。**
