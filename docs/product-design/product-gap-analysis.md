@@ -149,7 +149,7 @@
 - Agent 如何找到并继续编辑已有成果？
 - Artifact、Evidence、Knowledge 的边界是什么？
 
-初步建议：MVP 至少需要成果列表、基本预览、归属与权限、可引用和可继续编辑的能力；高级协作编辑后续考虑。
+当前基线：MVP 文件闭环由 Personal Space / Project Space 提供，包括文件列表、目录操作、预览、上传、下载和编辑等基本能力。Artifact 可在未来作为成果交付、审阅、发布和版本管理抽象，但不是 MVP 文件系统的前提。
 
 ### GAP-05：持久化 Space、Sandbox 与 Computer Use
 
@@ -163,10 +163,10 @@
 
 潜在能力：
 - 文件系统、浏览器、终端和项目文件。
-- Local Workspace 与 Cloud Workspace。
+- 通过统一 Workspace 接口访问持久化 Space 文件。
 - 跨 Execution 保留必要工作状态。
 - 用户查看和接管 Agent 当前工作。
-- Workspace 与 Project、Agent、Work 的关联。
+- Space 与 Project 的归属、成员权限和 Sandbox 挂载授权。
 - 资源生命周期、清理、快照和恢复。
 
 待解决问题：
@@ -293,7 +293,7 @@
 - 基础 Goal 与 Work 关联。
 - Project Memory（MVP）；Personal Memory 留待后续阶段。
 - Skills、Tools、Connectors。
-- Artifact 基础管理。
+- Personal / Project Space 文件闭环（Artifact 交付抽象暂缓）。
 - 基础 Workspace / Sandbox。
 - 关键操作审批与操作记录。
 - 长程执行、恢复和进度跟踪。
