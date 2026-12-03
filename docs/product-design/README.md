@@ -16,7 +16,7 @@
 | [Agent Domain](./agent-domain.md) | Agent 身份、所有权、版本、能力、记忆、参与、委派绑定与治理 | Design baseline |
 | [Plan Domain](./plan-domain.md) | Work Plan、Plan Version、Milestone、Task、Verification、Replanning 与 Agent Local Plan | Proposed |
 | [Advanced Plan Runtime Proposal](./plan-runtime-integration.md) | Task Revision / Attempt、Coordinator、Outbox 与复杂恢复 | Deferred / Historical Proposal |
-| [Execution ↔ Plan Gap Analysis](./execution-plan-gap-analysis.md) | 现有 Execution 基础设施复用边界、旧 Task 迁移风险与 Plan Runtime 实施顺序 | Review |
+| [Execution ↔ Plan Gap Analysis](./execution-plan-gap-analysis.md) | 旧版 Plan Runtime 方案下的代码复用与迁移风险 | Historical Review / Re-evaluate |
 | [Advanced Plan Persistence](./plan-persistence-transaction-design.md) | 多层 Plan 对象的持久化、事务和 Outbox / Inbox | Deferred / Re-evaluate |
 | Conversation & Collaboration Domain | Conversation、Message、Proposal、Decision、Membership | Planned |
 | Work & Workflow Domain | Work、Task、必要交互和 Workflow/DAG | Product Baseline / Evolving |
