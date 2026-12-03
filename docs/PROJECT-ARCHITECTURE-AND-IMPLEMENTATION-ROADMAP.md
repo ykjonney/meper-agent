@@ -203,7 +203,7 @@ Worker
 
 **B. Work 与 Plan**
 1. Work Owner、Creator、Assignment 的 MVP 最小模型。
-2. Work Run 状态机、重试、重新规划、完成验收和多个顶层 Execution 的聚合规则。
+2. Work 状态、重试、重新规划、完成验收和多个 Execution 的最小聚合规则。
 3. Task 多 Assignee、并行执行、运行中 Replanning 的迁移语义。
 4. Verification 风险等级和独立验证要求。
 
@@ -235,7 +235,7 @@ Application Services
                  │
                  ▼
 Domain Coordinators
-  Plan Coordinator       Agent & Delegation Resolver
+  Work Coordinator        Agent & Delegation Resolver
   Context Session Resolver   Artifact / Collaboration services
                  │
                  ▼
@@ -310,8 +310,8 @@ InvocationInput
 ### 7.2 主要缺口
 
 1. 旧 Workflow Task 仍承担部分生产执行入口和业务状态权威；Plan Domain 尚未正式接管。
-2. 新产品 Work / Work Run 与旧 Task、Workflow Run、Session 的迁移映射尚未完成。
-3. Plan Task、Task Revision、Task Attempt、Coordinator、Verification 和 Plan Outbox/Inbox 尚需建设。
+2. 新产品 Work 与旧 Task、Workflow Run、Session 的迁移映射尚未完成。
+3. MVP Work / Task 最小持久化和 Agent 更新接口尚需建设；高级 Plan Coordinator / Attempt 机制暂缓。
 4. 产品级 Conversation / Context Session Resolution 尚未定稿。
 5. 通用 History Recall、Artifact Recall 和多 Work 上下文选择仍需补齐。
 6. Skill / Capability 的统一治理和执行授权模型尚未收口。
@@ -340,7 +340,7 @@ InvocationInput
 工作：
 - 评审本总文档中的领域关系和待决问题。
 - 冻结 Execution 与 Plan 的集成契约、事件契约和状态权威矩阵。
-- 完成 Work / Work Run / Conversation / Context Session 的最小关系决策。
+- 完成 Work / Conversation / Context Session 的最小关系决策。
 - 盘点旧 Task、Workflow Run、Session 的实际读写入口。
 - 为当前 Execution、Checkpoint、Tool Ledger、Recovery 和 Context Compression 建立回归测试基线。
 
@@ -530,7 +530,7 @@ InvocationInput
 1. Conversation / Context Session Resolution：实体关系、Resolver、Resume / Fork / Reset、并发规则。
 2. Work / Task MVP：Owner、生命周期、任务状态、Execution 关联和完成验收。
 3. Capability / Skill Runtime：能力装配、版本一致性、授权、执行和审计。
-4. Collaboration / Artifact MVP Spec：用户流程、数据契约、访问控制和验收标准。
+4. Project Collaboration MVP Spec：Conversation、成员协作、提案/决策、访问控制和验收标准。
 5. MVP End-to-End Specification：端到端场景、验收矩阵、迁移和回滚策略。
 
 ### 11.3 更新规则
