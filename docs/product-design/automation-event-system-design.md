@@ -63,6 +63,8 @@ Condition Trigger 可以作为用户可理解的产品能力，但底层不必�
 
 Trigger 是匹配规则，不是常驻监听进程。监听、轮询和条件计算由平台 Runtime 负责。
 
+需要区分**业务策略**与**Routine 触发**：例如“CI 必须通过才能合并 PR”是仓库/组织的合并策略，应由 GitHub Ruleset、Branch Protection 或等价策略执行；它不是 Routine 的执行失败。CI 失败可以作为 Event Trigger，唤醒 Bot 分析原因，但 Bot 正常识别并报告 CI 失败属于正常业务结果。
+
 ## 4. 统一 Event System 架构
 
 推荐采用“外部事件先进入平台统一 Event System，再由平台决定唤醒哪些 Bot”的模式。
@@ -211,6 +213,8 @@ Routine Run 是自动化触发和运行历史，不是 Work 的别名，也不�
 
 重试投递不等于重做业务动作。对外部写操作仍需幂等键、状态查询或审批保护。
 
+**失败范围边界：**这里的 Retry / Dead Letter 针对事件接收、持久化、路由、调度和执行链路的技术/运行异常，不针对 AI 得出的业务结论。AI 发现 CI 失败、代码缺陷、风险或违规，是正常业务结果；只有 Bot 因模型服务异常、工具调用异常、Runtime/Sandbox 故障、超时或中断等原因未能正常完成任务，才属于执行失败。业务策略拒绝某项操作（例如 CI 未通过而拒绝合并）也是策略正常生效，不是 Routine Failed。
+
 ### 7.3 原始载荷与数据生命周期
 
 原始载荷可能包含 Slack 消息、邮件正文、评论、用户标识和敏感内容。平台应定义：
@@ -302,14 +306,33 @@ Routine Run 是一次触发运行记录，不等于 Work 或 Execution。
 最小状态建议：
 - Pending：已匹配，等待调度。
 - Running：已经开始执行。
-- Succeeded：成功。
-- Failed：失败。
-- Skipped：执行前发现已不满足触发条件或不再适用。
+- Succeeded：执行链路正常完成；业务结果可以是“发现问题”“没有发现问题”“条件不满足”或“策略拒绝操作”。
+- Failed：Routine 自身的触发处理或执行链路发生异常，未能正常完成。
+- Skipped：执行前发现已不满足触发条件或不再适用（是否保留为独立状态仍待确认）。
 - Cancelled：在开始前因 Pause / Archive 等操作取消。
 
 需要审批时复用现有 Work / Execution 审批机制。Routine Run 可以展示等待审批等派生信息，但不另建一套 Routine 专属审批状态机。
 
 Bot 可以直接处理简单事件而不创建 Work；只有需要持续推进、恢复或验收的任务才创建 Work。运行历史至少展示触发来源、匹配的 Trigger、执行 Bot、开始/结束时间、结果及失败原因。
+
+### 8.7 执行状态与业务结果分离
+
+Routine Run 至少需要表达两个独立维度：**执行状态**和**业务结果**。不能用 Run 的 Succeeded / Failed 表示业务对象是否符合要求。
+
+| 场景 | Run 执行状态 | 业务结果 |
+|---|---|---|
+| Bot 正常审查 PR，发现 CI 失败 | Succeeded | 发现 CI 问题 |
+| Bot 正常审查 PR，发现代码缺陷 | Succeeded | 发现代码问题 |
+| Bot 正常检查，未发现问题 | Succeeded | 未发现问题 |
+| CI 未通过，合并策略拒绝合并 | 若 Routine 正常完成则 Succeeded | 操作被策略拒绝 |
+| GitHub API 限流，重试后完成 | Succeeded | 按实际分析结果记录 |
+| GitHub 授权过期，无法读取 PR | Failed（或等待重新授权，具体状态待定） | 结果未完成 |
+| 模型服务、Tool、Runtime 或 Sandbox 异常导致任务无法完成 | Failed | 结果未完成或部分完成 |
+| 执行中断，外部写操作结果未知 | 不能直接判定成功或失败；需核实副作用状态 | UNKNOWN / 待核实 |
+
+执行失败应记录失败阶段、错误类别、是否可重试、重试次数、最后错误及关联事件/工具调用。AI 对业务问题的识别、分类和建议应记录在业务结果中，不进入失败统计。
+
+重试只用于可恢复的执行链路异常。对于授权失效等需要用户介入的问题，应暂停后续执行并提示重新授权；对于结果未知的外部副作用，先查询 Provider 当前状态，不得盲目重放。
 
 ## 9. MVP 范围候选（待确认）
 
@@ -359,15 +382,36 @@ Bot 可以直接处理简单事件而不创建 Work；只有需要持续推进�
 
 ## 11. 待决问题
 
+以下问题仍需讨论；已确认的 Routine 归属、Pause / Update 语义、Trigger OR 关系及不引入独立 Revision 对象不再列为待决项。
+
+### 11.1 产品范围与授权
+
 1. MVP 首批 Provider 是否确定为 GitHub、Slack 和通用 Webhook？
 2. Connection 的所有者是 User、Organization，还是支持两者并存？个人授权如何安全地用于 Project Routine？
 3. 一个 Connection 对多个 Project / Routine 的共享授权如何表达和撤销？
+4. Routine 创建者离开组织、失去 Project 权限或 Bot 被停用后，Routine 应暂停、转移 Owner，还是要求重新指定执行者？
+
+### 11.2 运行与并发
+
 5. 同一 Routine 对同一资源的并发策略：拒绝、排队、合并还是替换？
-6. Event Store 与 Queue 是否采用单库 Outbox，还是独立消息系统？
-7. Event 原始载荷保留期限和隐私策略如何确定？
-8. Condition Trigger 的状态检查频率、成本和 SLA 如何配置？
-9. Routine Run 与 Work 的关联是否需要支持一对多，还是先限制为零或一个主要 Work？
-10. 用户如何配置 Bot 的主动提醒、主动建议和主动执行权限？
+6. Routine Run 与 Work 的关联是否需要支持一对多，还是先限制为零或一个主要 Work？
+7. Run 的超时、最大重试次数、退避策略和总运行预算如何设定？哪些错误可自动重试，哪些必须等待用户处理？
+8. 普通配置更新后，Pending Run 在开始时使用最新配置并重新验证触发条件；这一语义是否作为最终规则？
+9. `Skipped` 是否需要作为独立 Run 状态，还是记录为未触发/忽略原因即可？
+
+### 11.3 事件与数据可靠性
+
+10. Event Store 与 Queue 是否采用单库 Outbox，还是独立消息系统？
+11. Event 原始载荷保留期限和隐私策略如何确定？
+12. 同一 Provider Event ID 的去重窗口、无 Event ID 时的幂等键，以及人工 Replay 的防副作用规则如何确定？
+13. Condition Trigger 的状态检查频率、成本和 SLA 如何配置？
+
+### 11.4 用户体验与治理
+
+14. 用户如何配置 Bot 的主动提醒、主动建议和主动执行权限？
+15. 哪些 Run 结果需要通知用户：仅失败/阻塞/需决策，还是允许 Routine 单独配置成功通知？
+16. Routine 的测试运行、手动触发、重放和失败恢复，哪些进入 MVP？
+17. 业务策略（例如 CI 必须通过才能合并）由 Provider 原生策略还是平台 Policy 管理？平台是否只负责在 Bot 尝试操作时执行策略检查？
 
 ## 12. 当前结论
 
