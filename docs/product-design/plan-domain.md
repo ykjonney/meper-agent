@@ -1,366 +1,225 @@
-# Plan Domain：目标导向规划与任务管理
+# Work、Plan 与 Task 领域设计
 
-> 状态：**Proposed（领域设计基线，部分原则已确认）**
+> 状态：**Product Baseline（核心边界已确认；高级计划机制待验证）**
 >
-> 本文定义 Work Plan、Plan Version、Milestone、Task、Dependency、Verification 与 Agent Local Plan 的产品领域边界。
+> 日期：2026-12-03
 >
-> 本文描述目标产品模型，不代表当前代码已经实现。与统一 Execution、Step、Checkpoint、ToolInvocation 和恢复协议的关系见 [Domain Model Overview](./domain-model.md) §5、§8 及 [Execution Model Proposal](../EXECUTION-MODEL-PROPOSAL.md)。
+> 本文定义用户可见的 Work 与 Agent 规划能力。它优先描述产品语义，不要求每个概念都成为独立数据库实体。与底层 Execution、Step、Checkpoint、ToolInvocation 的关系见 [Domain Model Overview](./domain-model.md) 和 [Execution Model Proposal](../EXECUTION-MODEL-PROPOSAL.md)。
 
-## 1. Purpose and Principles
+## 1. 核心判断
 
-Plan 是 Agent Runtime 的一等能力：它把业务目标转化为可执行、可分配、可追踪、可验证并可调整的工作方案。
+**Work 是一个需要持续推进的业务目标及其计划/任务状态；Plan 不必成为 Work 下面另一个强制的独立产品对象。**
 
-Plan 不是 Todo List，也不是 Workflow/DAG 的别名：
+用户从 Conversation 发起任务。Agent 判断任务是否需要持续跟踪：
 
-- **Work** 定义业务目标、约束、Owner 和最终验收责任。
-- **Work Run** 表示一次实际推进 Work 的业务执行周期。
-- **Plan** 描述该 Work Run 当前采用的整体执行方案。
-- **Task** 是 Plan 中可分配、可追踪和可验证的基本工作单元；Todo 是 Task 面向用户的清单视图。
-- **Execution** 承载 Agent、Workflow 或工具相关的实际技术运行。
-- **Verification** 判断 Task 或 Work 是否满足其验收条件。
-- **Workflow** 表达需要确定性执行和强制 Gate 的可复用流程，不取代 Agent 的目标导向规划。
+- 简单、即时、低复杂度的请求，直接在当前交互中完成，不创建 Work。
+- 需要多步骤推进、跨时间持续、等待用户/外部条件、可恢复或需要验收的任务，创建 Work。
+- Work 创建时记录目标、约束、必要的任务清单和验收要求。
+- Agent 可以根据执行情况调整任务清单和顺序，但不能擅自改变用户目标、明确约束、审批要求或验收标准。
 
-核心原则：
+Work 不是一次模型调用、一次 Execution、一个 Sandbox，也不是必须采用 DAG 的 Workflow。
 
-1. Plan 管理“准备如何实现目标”，Execution 记录“实际发生了什么”。
-2. Task 不等于模型调用、Execution、Workflow Step 或 Tool Invocation；一个 Task 可以跨越多个 Execution。
-3. Plan 状态、Task 状态和 Execution 状态各自有权威来源，不重复维护同一事实。
-4. Agent 可以提出计划和完成声明，但不能修改用户明确的目标、约束、审批要求或验收标准。
-5. 计划结构变化必须可追溯；重新规划不能抹去已发生的执行事实、完成任务和证据。
-6. Skill 可以提供 Planning Guidance、Procedure 和 Verification Rules，但 Plan 的持久化、版本和状态由平台管理。
-7. Todo 是交互投影，不是独立领域事实源。
+## 2. 核心领域边界
 
-## 2. Domain Relationship
+| 概念 | 语义 | 是否 MVP 必须独立对象 |
+|---|---|---|
+| Conversation | 用户与 Agent 的交互历史；Work 的唯一归属边界 | 是 |
+| Work | 需要持续推进的业务目标、计划、任务与验收状态 | 是 |
+| Task | Work 中可跟踪的工作项 | 是（可先作为 Work 子资源） |
+| Todo / Reminder | Agent 的轻量待办提醒，用于提示未完成事项 | 否，不等同于 Task |
+| Execution | 一次实际运行，负责模型/工具执行、事件、Checkpoint 和恢复 | 是 |
+| Step | Execution 内部执行步骤或运行事件的结构化表示 | 由 Execution Runtime 决定 |
+| Workflow / DAG | 需要确定性执行、固定顺序或强制 Gate 的可复用流程 | 按需 |
+| Verification | 根据验收标准和证据判断任务/Work 是否完成 | 能力必须有；MVP 可先轻量实现 |
+| Agent Local Plan | Agent 为局部工作制定的内部计划 | 否，可先作为执行上下文 |
 
-```text
-Work
-└── Work Run
-    └── Work Plan (stable identity)
-        ├── Plan Version (immutable plan-structure snapshot)
-        │   ├── Goal / Constraints
-        │   ├── Acceptance Criteria
-        │   ├── Milestones
-        │   ├── Tasks
-        │   └── Dependencies
-        └── Active Plan Version
+不要为了表达“先做 A 再做 B”而同时创建 Work Plan、Plan Version、Milestone、Task Revision、Task Attempt 等多层对象。只有当真实业务需要独立生命周期、并发控制或审计时，才将其提升为独立持久化模型。
 
-Task
-├── Assignment / Assigned Agent
-├── Execution(s)
-├── Delegation(s)
-├── Evidence
-└── Verification(s)
+## 3. Work 生命周期与归属
 
-Delegated Task
-└── Delegation
-    └── Agent Local Plan
-        ├── Local Tasks
-        ├── Local Executions
-        └── Handoff Result / Evidence
-```
+### 3.1 创建与归属
 
-### 2.1 Work Run and Plan Cardinality
+- Agent 根据目标复杂度、持续时间、阻塞可能性和验收需求判断是否创建 Work。
+- 用户可以在产品交互中调整 Work 边界或明确要求创建/不创建。
+- 每个 Work 必须且只能归属一个 Owner Conversation。
+- Work 可以显式关联 Project，但关联 Project 不改变 Owner Conversation，也不自动共享 Work 的执行状态或私人上下文。
+- Work 可以访问 Personal Space / Project Space 中被授权的文件；文件长期归属由 Space 决定，不由 Work 拥有。
 
-**Confirmed direction：**
+### 3.2 生命周期
 
-- 一个 Work 可以有多个 Work Run。
-- 一个 Work Run 有一个稳定的 Work Plan 身份。
-- 一个 Work Plan 可以有多个 Plan Version。
-- 同一时刻，一个 Work Plan 只有一个 Active Plan Version。
-- 新 Plan Version 替代旧版本成为 Active Version；旧版本保留为历史，不被覆盖。
+Work 的业务状态应表达用户关心的整体进度，例如：
 
-这里的“一个 Plan”指同一 Work Run 的主计划身份，不限制未来引入独立子计划或其他计划类型；如需多个并行、互相独立的主计划，必须另行定义协调和验收语义。
+- Active：正在推进。
+- Blocked：因权限、审批、外部条件或用户输入而无法继续。
+- Completed：满足最终验收条件。
+- Failed：按当前策略无法继续，且没有可行的自动恢复路径。
+- Cancelled：由有权主体取消。
 
-### 2.2 Work Plan and Agent Local Plan
+Paused / Awaiting Approval 等具体状态是否单独呈现，可由产品交互决定；不要让 Work 状态复制 Execution 的技术状态。
 
-Work Plan 管理 Work Run 的整体目标、任务分解、优先级、依赖、责任分配和验收进度。
+### 3.3 Work 可以跨 Execution
 
-Agent Local Plan 是某个 Agent Worker 为完成被分配或委派的工作而制定的局部方案。它必须关联：
-- 所属 Work Run；
-- 对应的父 Task；
-- 对应的 Delegation（若由委派产生）；
-- 负责执行的 Agent / Worker Execution。
+Work 是持续目标，Execution 是一次运行。一个 Work 可以经历多个 Execution：
 
-Local Task 的完成只表示局部工作完成，不自动使父 Task Completed。父 Task 仍需按自己的 Acceptance Criteria 完成验证。
+- 一次 Execution 正常结束，不代表 Work 完成。
+- Execution 因等待审批、用户输入或外部条件结束时，Work 可以保持 Active 或 Blocked。
+- 后续继续推进时，Runtime 创建新的 Execution，并读取 Work 当前目标、任务状态、Todo 提醒和必要上下文。
+- Work 结束后保留结果、验收和关联文件，不再作为活动任务继续执行。
 
-**Proposed：** Work Plan 与 Agent Local Plan 复用相同的 Plan / Plan Version / Task 概念，通过 scope 和 parent-task / execution 关联表达层级，避免维护两套不兼容的计划系统。MVP 可先支持一层委派和 Local Plan。
+## 4. Task 与计划表达
 
-## 3. Core Objects
+### 4.1 Task 是可选的结构化分解
 
-### 3.1 Plan
+Work 可以包含简单 Task 列表，用于呈现关键步骤、责任和完成情况。不是每个 Work 都需要拆分 Task；短小任务可以只有目标和结果。
 
-Plan 是一个稳定的计划身份，通常由一个 Work Run 持有。
+MVP Task 字段建议保持精简：
 
-建议职责：
-- 引用所属 Work Run；
-- 指向当前 Active Plan Version；
-- 维护计划级执行状态；
-- 记录创建来源、规划者、触发原因和生命周期时间；
-- 关联计划版本和重新规划历史。
+- 稳定 ID；
+- 标题和简要说明；
+- 状态；
+- 可选依赖；
+- 可选负责人 / Agent；
+- 可选验收条件；
+- 结果摘要和 Evidence 引用。
 
-Plan 不保存 Execution Lease、Tool Invocation 状态或 Sandbox 资源状态。
+任务依赖优先支持简单的先后关系。高级 DAG、动态调度、跨 Work 依赖暂缓。
 
-### 3.2 Plan Version
+### 4.2 Agent 负责规划，Runtime 负责可靠性
 
-Plan Version 是某一时刻计划结构的不可变快照。
+Agent 可以：
+- 决定是否创建 Work；
+- 将目标拆成必要的 Task；
+- 调整未完成 Task 的顺序、内容和依赖；
+- 在授权范围内委派专业 Agent；
+- 根据新证据重新规划；
+- 提交任务完成声明和结果。
 
-建议内容：
-- Plan Goal：本计划要实现的目标，必须与 Work 目标一致；
-- Constraints：执行约束和不可违反条件；
-- Acceptance Criteria：计划层面的验收标准；
-- Milestones、Tasks 和 Dependencies；
-- 任务分配和计划策略的版本化引用；
-- Planner / Agent / Skill Guidance 的来源引用；
-- Replan Reason：本版本产生的原因及触发证据。
+Runtime 负责：
+- 持久化 Work 与 Task 的权威状态；
+- 校验状态转换和用户权限；
+- 记录执行关联、关键事件和 Evidence；
+- 防止重复派发和并发状态覆盖；
+- 在恢复时重建 Work 当前状态；
+- 执行审批、工具权限和安全策略。
 
-计划结构变化时创建新版本。Task 的运行进度、Execution 事件和工具调用结果不是 Plan Version 内容，不应因进度变化而不断生成新版本。
+Agent 的计划可以变化，但已发生的 Execution、工具调用、副作用和已保存文件是事实，不能因重新规划而被抹除。
 
-### 3.3 Milestone
+### 4.3 Replanning
 
-Milestone 表示一个可识别的阶段性目标，用于组织和呈现一组 Task，并定义阶段完成条件。
+重新规划是 Work 推进中的正常行为，不要求每次都生成完整 Plan Version。
 
-**Proposed：** Milestone 在领域语义上独立，但 MVP 可以采用 Plan Version 内的轻量实体或 Task Group 实现，不要求独立服务或独立集合。Milestone 完成必须基于其必要 Task 和阶段验收条件，而不是简单统计 Todo 勾选数。
+当目标、约束、依赖、证据或执行结果发生实质变化时：
+1. Agent 读取当前 Work 和 Task 状态。
+2. 形成调整建议及原因。
+3. Runtime 校验调整是否违反用户目标、权限和审批要求。
+4. 更新未完成 Task；必要时保留历史变更记录。
+5. 已完成 Task 和已发生执行事实不被静默改写。
+6. 对正在执行且受计划变化影响的任务，先协调停止、等待或继续，不允许仅修改计划就假设旧 Execution 已停止。
 
-### 3.4 Task
-
-Task 是 Plan 中最小的业务工作单元。它表达需要完成的工作，而不是执行它的进程或一次模型调用。
+只有未来需要复杂审计、并行工作副本或计划结构比较时，再引入不可变 Plan Version / Revision 体系。
 
-建议字段/关系：
-- stable task identity；
-- title、description、purpose；
-- acceptance criteria；
-- dependency references；
-- milestone reference（可选）；
-- assignee / assigned Agent（可选）；
-- priority、required / optional 标记（如适用）；
-- status；
-- Execution / Delegation references；
-- Evidence 和 Verification references；
-- result summary；
-- created / updated timestamps。
-
-Task 应具有稳定身份，以便跨 Plan Version 追踪。新版本可以保留、调整、拆分、替换或取消未完成 Task；拆分和替换必须保留来源关系，例如 `derived_from`、`supersedes`，不能把旧 Task 的执行历史直接挪给新 Task。
-
-**Open：** Task 是否允许多个并行 Assignee、任务锁定和显式协作者，需结合 Assignment Domain 进一步确定。MVP 建议一个主要负责 Agent / User，可有多个 Execution 参与。
-
-### 3.5 Dependency
-
-Dependency 表达 Task 之间的先后或条件关系。
-
-MVP 建议先支持基础的 finish-to-start 依赖：前置 Task 达到指定可接受状态后，后置 Task 才可进入 Ready。依赖必须防止环路，并能解释阻塞原因。
-
-复杂依赖类型、动态 DAG 调度、跨 Work / 跨 Work Run 依赖暂缓；底层关系不应限制未来扩展。
-
-### 3.6 Acceptance Criteria
-
-Acceptance Criteria 描述可判断的完成条件，可分别作用于 Work、Plan、Milestone 和 Task。
-
-规则：
-- Work 的目标、用户明确约束和最终验收标准是上层权威要求。
-- Agent 可以细化或补充 Task 级验收条件，但不能削弱或改写上层要求。
-- 验收条件应尽量可观察、可测试，并能关联验证方式。
-- 如果 Agent 发现要求冲突或不可实现，应创建 Interaction / 请求澄清，而不是自行更改要求。
-
-### 3.7 Evidence and Verification
-
-Evidence 是支持执行结果或完成结论的可追溯材料，例如 Artifact Version、测试报告、工具调用结果、日志、数据来源、外部资源引用或人工确认记录。
-
-Verification 是针对 Acceptance Criteria 执行的检查，并记录：
-- 验证对象（Task / Milestone / Plan / Work）；
-- 适用的 Acceptance Criteria；
-- Verification Policy / Method；
-- 验证者（系统验证器、Agent、User 或授权主体）；
-- 输入 Evidence；
-- 结果、时间和失败原因。
-
-Evidence 可以引用 Artifact、Execution Event 或 ToolInvocation 结果；不应把大文件或执行日志复制进 Plan 文档。
-
-## 4. Task Lifecycle
-
-以下状态机为 **Proposed**，需要与现有 Task / Execution 状态和 UI 投影进一步对齐。
-
-| Status | Meaning |
-|---|---|
-| Draft | 已创建，尚未满足进入执行队列的条件 |
-| Ready | 依赖和前置条件满足，可以执行 |
-| In Progress | 正在推进，可能关联一个或多个 Execution |
-| Blocked | 因外部条件、Interaction 或依赖问题无法继续 |
-| Verifying | Agent 已提交结果，正在执行验收 |
-| Completed | 按适用 Verification Policy 验收通过 |
-| Failed | 按当前策略无法继续，需重试、重新规划或人工处理 |
-| Cancelled | 经授权取消 |
-| Skipped | 计划调整后确认不再需要执行 |
-
-状态规则：
-- Task 创建后可为 Draft；被纳入 Active Plan 且前置条件满足时成为 Ready。
-- Ready 被选中执行后进入 In Progress。
-- 依赖、权限、资源或用户输入问题可使 Task 进入 Blocked。
-- Agent 的“已完成”是 completion claim，不是 Completed 状态；提交结果和证据后进入 Verifying。
-- Verification 通过后才能进入 Completed。
-- Verification 未通过时可回到 In Progress / Ready、进入 Blocked，或按策略进入 Failed。
-- Cancelled / Skipped 必须记录原因和操作者；已完成任务不能因重新规划被静默改为 Skipped。
-- 允许的状态转换由平台领域规则校验，不由模型任意写入。
-
-## 5. Risk-based Verification Policy
-
-**Confirmed direction：** 采用风险分级验证，而不是所有任务一律人工验收，也不是所有任务都由 Agent 自我声明完成。
-
-每个 Task 可关联 Verification Policy，至少表达：
-- 风险级别或风险标签；
-- 必需验证方式；
-- 需要的 Evidence 类型；
-- 是否允许 Agent 自检；
-- 是否要求独立验证器；
-- 是否需要人工审批 / 确认；
-- 失败后的处理策略。
-
-示例：
+## 5. Todo 与 Reminder
 
-| Task type | Baseline verification |
-|---|---|
-| 普通信息收集 | 检查结果结构和来源证据；低风险场景可由 Agent 自检 |
-| 代码修改 | 测试、Lint、静态检查或 Review 证据，按任务风险组合 |
-| 数据分析 | 检查数据来源、计算过程、关键结果和可复现性 |
-| 生产环境操作 | 执行权限与 Policy 检查；按风险强制审批和操作后验证 |
-| 企业关键决策 | 授权主体确认；Agent 总结不能代替正式决策 |
+Todo 是 Agent 使用的轻量提醒机制，不是 Work Task 的替代品，也不是第二套长期任务管理系统。
 
-强制规则：
-1. Agent 可以提交 completion claim、result 和 Evidence，但不能绕过 Policy。
-2. Verification Policy 指定的 Gate 必须由平台、验证器或授权人工主体执行。
-3. Verification 结果必须可追溯到具体 Evidence 和 Acceptance Criteria。
-4. Verification 通过不代表 Work 自动完成；Work 还必须满足自身最终 Acceptance Criteria。
-5. 权限、审批和安全 Policy 优先于 Skill 建议或 Planner 决策。
+- Todo 用于提醒 Agent 尚未完成的事项、下一步或离开前需要记住的状态。
+- Todo 状态独立保存，不随模型上下文压缩而丢失。
+- Runtime 在 Execution 正常结束前检查是否仍有未完成 Todo，并提醒 Agent 一次。
+- 未完成 Execution 后续恢复时，入口读取 Todo 并提醒一次。
+- 提醒不是强制门控；Agent 可以继续执行，也可以说明阻塞后结束。
+- Todo 不应被自动解释为用户承诺、Work Task 或验收结果。
 
-## 6. Replanning and Versioning
+如果用户需要长期跟踪、分配、验收的工作项，应使用 Work Task，而不是只写入 Todo。
 
-Replanning 是 Agent Runtime 的正常能力，不是直接编辑 Todo 列表。
+## 6. Execution、后台 Work 与 Shell Process
 
-触发原因可以包括：
-- 新证据改变原有判断；
-- 某项任务不可行或依赖不可获得；
-- Verification 失败；
-- 用户修改目标或约束；
-- 资源、权限或预算条件变化；
-- 子 Agent 返回结果要求调整后续工作。
-
-Replanning 流程：
-1. 记录触发原因和相关 Evidence / Event。
-2. 读取当前 Active Plan Version、Task 状态、Execution / Delegation 状态、Interaction 和已有结果。
-3. 生成新的 Plan Version，并说明变化。
-4. 校验新计划没有削弱 Work 的目标、约束和 Acceptance Criteria。
-5. 建立新旧 Task 的保留、拆分、替代、取消关系。
-6. 原子地将新版本设为 Active Version。
-7. 将新版本中的 Ready Task 交给 Runtime 继续推进。
-
-历史规则：
-- 已完成 Task、Execution、Delegation、ToolInvocation 和 Evidence 是历史事实，不能被新版本覆盖。
-- 运行中的 Task 不得在没有协调策略的情况下被新版本静默删除；需要先等待、取消、暂停或显式迁移。
-- 旧 Plan Version 保留，标记为 Superseded / Historical；Plan 的执行状态与 Version 的采用状态分开管理。
-- Plan Version 变更不代表创建新的 Work Run；只有新的业务执行周期才创建新的 Work Run。
-
-**Confirmed（PD-022）：** Task 采用 Task Identity、Task Revision、Task Runtime State 三层分离。Identity 在版本间保持稳定；Revision 不可变；Runtime State 单独维护当前状态和活动 Attempt 指针。Plan Version 通过显式 PlanVersionTask 关系引用 Task Revision。结构性变化通过新 Revision 或新 Task + lineage relation 表达。
-
-### 6.1 Task Attempt and Revision Binding
-
-**Confirmed（PD-031）：** 一个 Task 默认最多允许一个活动业务 Attempt。一个 Attempt 可以关联多个 Execution / Delegation，以支持同一业务尝试中的多 Agent 协作。Attempt 不等于 Execution；Worker 崩溃恢复同一 Execution 不创建新 Attempt。Attempt 的状态机、Coordinator、数据库约束和 Recovery 协议见 [Plan Runtime Integration & Recovery Protocol](./plan-runtime-integration.md)。
-
-## 7. Runtime, Execution and Recovery Integration
-
-Plan Domain 与 Execution Domain 协作，不取代 Execution Domain。
-
-| Plan concept | Runtime / Execution relationship |
-|---|---|
-| Plan / Plan Version | 定义当前目标导向执行方案；版本固定并可追溯 |
-| Task | 可关联多个 Execution / Delegation；不是 Execution 的别名 |
-| Task status | 业务工作进度；不取代 Execution status |
-| Dependency | 决定 Task 是否 Ready；不直接承担资源调度 |
-| Evidence | 引用 Execution、ToolInvocation、Artifact 等事实 |
-| Verification | 消费 Evidence，产生可追溯的验收结论 |
-| Checkpoint | 保存恢复所需的运行进度，不复制 Plan 作为唯一状态源 |
-
-恢复时，Runtime 至少需要重建：
-- Work Run 与 Active Plan Version；
-- Task 状态、依赖和 Assignment；
-- 未完成 Task 对应的 Execution / Delegation；
-- 当前 Interaction、等待原因和审批状态；
-- Evidence 与 Verification 记录；
-- ToolInvocation 的已提交、失败或 UNKNOWN 副作用状态。
-
-Checkpoint 负责记录一致性恢复位置；Plan / Task 持久化记录业务计划与进度；Execution / ToolInvocation 记录运行事实和外部副作用。三者通过稳定 ID 和事件关联，不互相复制成多个权威状态源。
-
-Task 重试与 Worker 恢复也必须区分：
-- Worker 崩溃、Lease 接管或消息重投递：恢复同一 Execution，不自动重置 Task。
-- 同一 Task 的局部 Step / Tool 重试：遵循 Execution 的幂等和副作用裁决协议。
-- 业务策略决定重新执行整个 Task：创建新的 Execution / Attempt 关联，保留之前结果和失败证据。
-- ToolInvocation 结果 UNKNOWN 时不得盲目重试；先查询外部状态、使用幂等键或进入人工裁决。
-
-## 8. Skill, Workflow and Delegation Integration
-
-### 8.1 Skill
-
-Skill 可提供：
-- Planning Guidance：建议如何拆分目标、排序和选择策略；
-- Procedure：Task 内部的专业执行步骤；
-- Completion Rules：专业完成条件；
-- Verification Rules：需要哪些证据和检查。
-
-Skill 不负责成为平台 Plan 状态的唯一存储，也不应自行覆盖 Work 的用户验收要求。Skill 的 Required / Recommended / Conditional 指引与平台强制 Policy Gate 必须区分。
-
-### 8.2 Workflow
-
-Workflow Definition 是可复用的确定性流程；Plan 是 Agent 为达成目标动态生成和调整的方案。
-
-Task 可以由 Agent 执行，也可以绑定或触发 Workflow Execution。Workflow 的强制 Gate 必须由 Workflow Engine / Runtime 执行，不能仅依赖模型遵守 Skill 文本。
-
-### 8.3 Delegation
-
-父 Agent 的 Work Plan 维护整体 Task；委派时将一个 Task 或其明确子范围交给目标 Agent。
-
-子 Agent 可以生成 Agent Local Plan，并在其范围内拆分 Local Tasks。父 Task 通过 Delegation Handoff 接收：
-- 结构化结果；
-- 完成声明；
-- Evidence；
-- Local Verification 结果；
-- 未完成事项和阻塞原因。
-
-父 Task 是否 Completed 仍由父级 Acceptance Criteria 和 Verification Policy 决定。MVP 先支持有限层级和显式绑定的委派，不实现无限嵌套或动态 Agent Discovery。
-
-## 9. MVP and Deferred Scope
-
-### MVP
-
-- Work Run 关联稳定 Work Plan；
-- Plan Version 与单一 Active Version；
-- Plan Goal、Constraints 和 Acceptance Criteria；
-- Task 基础生命周期与持久化；
-- 基础 Milestone / Task Group；
-- 基础 Task Dependencies（无环、优先 finish-to-start）；
-- Task Assignment；
-- Completion Claim、Evidence 和 Verification；
-- 风险分级 Verification Policy 的基础规则；
-- Replanning、Task lineage 和历史版本；
-- Work Plan 与 Agent Local Plan 的父子关联；
-- 与 Execution、Delegation、Checkpoint、Recovery 的稳定关联；
-- Todo List 作为 Task 的 UI 投影。
-
-### Deferred
-
-- 复杂 DAG 可视化与动态并行调度；
-- 跨 Work / 跨 Work Run 依赖；
-- 多层嵌套 Agent Local Plan 的复杂聚合；
-- 自动计划优化、成本/时间最优调度；
-- 高级验证器市场和复杂验证工作流；
-- 跨多个 Work 的 Portfolio Planning。
-
-Deferred 表示暂缓实现，不代表产品不做。MVP 不需要复杂 DAG UI，但底层 Dependency 和 Plan Version 设计不得阻断未来扩展。
-
-## 10. Open Questions
-1. Milestone 在 MVP 中采用嵌入式结构还是独立持久化对象？
-2. Task 是否允许多个并行 Assignee，以及如何表达共同负责、协作和审阅？
-3. Task 状态在 Plan Version 变化时如何投影，尤其是运行中 Task 的暂停、迁移和取消策略？
-4. Verification Policy 的风险等级、默认策略和组织可配置边界如何定义？
-5. Verification 由 Agent 自检、独立 Agent、确定性验证器或人工执行时，如何定义独立性和防止自我验收？
-6. Work 最终验收与 Work Run 完成之间的状态转换和重开规则是什么？
-7. Agent Local Plan 是否复用同一 Plan 持久化模型，以及 Local Task 如何映射父 Task 的验收范围？
-8. 现有执行架构 Task 与产品 Plan Task 的数据模型、API 和迁移边界是什么？
+### 6.1 Execution
 
+Execution 是一次实际运行边界，负责技术状态、模型与工具调用、Step、Checkpoint、事件、资源绑定和恢复。Execution 不是 Work，也不是 Task。
+
+Task 可以关联多个 Execution；一次 Execution 也可能推进 Work 中多个相关 Task。MVP 不需要为每个模型调用或工具调用创建独立业务 Task。
+
+### 6.2 同步与后台行为
+
+- 默认情况下，Agent 在当前 Conversation 中推进 Work；用户在执行过程中输入新消息，通常表示打断/调整当前执行，而不是自动创建并行执行。
+- 对耗时较长、用户不必持续等待的工作，Agent 可以建议或按已授权规则将后续工作作为后台 Work 继续推进。
+- 用户也可以从一开始就启动独立后台 Agent Execution，不占用当前交互执行过程。
+- 后台 Work 仍归属其 Owner Conversation；后台执行不改变 Work 的业务归属。
+- 只有当任务确实已分离、状态和资源隔离明确时，用户才应在同一 Conversation 中继续进行不相关交互。
+
+### 6.3 Shell Process 不是后台 Work
+
+普通 Shell 命令的后台运行（例如启动服务、长时间编译或下载）是 Sandbox / Process Runtime 的进程管理行为。
+
+- Shell Process 可以属于某个 Execution。
+- 它不自动创建 Work，也不自动拥有独立的产品级目标、计划和验收状态。
+- Execution 结束时如何保留、监控或终止进程，由 Sandbox Runtime 策略决定。
+- 后台 Work 是产品层持续推进的工作；后台 Shell Process 是运行时仍在运行的进程。两者不能混用。
+
+## 7. Verification 与完成条件
+
+Agent 的“已完成”声明不自动等于 Work / Task Completed。
+
+- Work 以用户目标和最终验收条件为准。
+- Task 可以有局部验收条件。
+- Agent 提交结果和 Evidence；Runtime 根据风险决定是否需要自动检查、独立验证器或人工确认。
+- 普通低风险任务可以采用轻量验证。
+- 代码修改可使用测试、Lint、Review 等证据。
+- 生产环境操作和关键业务决策需要更严格的权限检查、审批和结果验证。
+- 验收失败时，Work 可以继续调整计划、重试或进入 Blocked；不能仅因 Execution 成功就标记 Work 完成。
+
+## 8. Agent Delegation 与 Workflow
+
+### 8.1 Delegation
+
+Agent 可以将 Work 中的局部任务委派给已显式绑定且获准使用的专业 Agent。委派默认不创建新的 Work；目标 Agent 的局部计划和执行属于委派执行上下文。
+
+父 Agent 仍对 Work 的最终目标和验收负责。子 Agent 的结果必须以结构化结果、Evidence 和可访问的 Space 文件交接；不能假设父子 Agent 自动共享完整对话或权限。
+
+### 8.2 Workflow / DAG
+
+Agent 负责理解目标、规划和动态调整；Workflow / DAG 负责需要确定性顺序、可复用步骤、强制 Gate 或稳定集成的流程。
+
+MVP 只在真实需要时使用 Workflow，不要求所有 Work 都转换成 DAG。高级 DAG 调度、复杂并行分支和自动成本优化属于后续能力。
+
+## 9. MVP 范围
+
+### 必须支持
+
+- Agent 根据任务需要创建或不创建 Work。
+- Work 唯一归属 Owner Conversation，可显式关联 Project。
+- Work 目标、状态、关键 Task、简单依赖和结果摘要持久化。
+- Work 可以跨 Execution 延续；Execution 结束不自动结束 Work。
+- Agent 可以在边界内调整未完成任务。
+- Todo 作为独立轻量提醒持久化，并在 Execution 边界提醒。
+- Work / Task 完成有基本 Evidence 与风险分级验证。
+- 支持用户打断、阻塞、审批等待和后续恢复。
+- 区分后台 Work 与后台 Shell Process。
+
+### 暂缓（不代表产品不做）
+
+- Work Run 作为独立业务聚合层。
+- 独立 Work Plan / Plan Version / Milestone 复杂版本体系。
+- Task Identity / Revision / Attempt 三层持久化模型。
+- 同一 Task 多个并行顶层 Attempt、竞争式 Agent 评估。
+- 任意嵌套 Local Plan 和多层 Plan 聚合。
+- 高级 DAG、自动调度和跨 Work 依赖。
+- 完整的变更集、计划 Diff 和计划回滚 UI。
+
+这些能力只有在并行执行、审计、复杂重规划或规模化调度确实需要时再引入。当前架构可以保留扩展点，但不应让这些对象成为 MVP 核心闭环的前置条件。
+
+## 10. 待验证问题
+
+1. 哪些 Work 状态需要直接呈现在用户 UI，哪些属于内部状态。
+2. Work 中 Task 的最小字段和完成验证默认策略。
+3. Agent 将当前 Work 转入后台时的用户确认与通知规则。
+4. 用户打断当前执行时，哪些 Shell Process 应继续、暂停或终止。
+5. Work 关联 Project 后，Project 成员可见哪些 Work 元数据，是否需要显式分享。
+6. 多 Agent 同时参与一个 Work 时，任务分配和结果交接的最小结构。
+7. 在什么业务场景下需要 Work Run、Plan Version、Task Revision 和 Attempt 独立持久化。
+
+## 11. 与历史设计文档的关系
+
+此前 [Plan Runtime Integration & Recovery Protocol](./plan-runtime-integration.md) 详细设计了 Work Run、Plan Version、Task Revision、Task Attempt、Coordinator、Outbox / Inbox 等机制。该文档保留为高级持久化与恢复机制的候选技术方案，但不再定义 MVP 必须采用的产品对象层级。
+
+实现时应先保证 Work、Task、Execution 的事实边界和可靠恢复，再按实际复杂度逐步引入更细的持久化模型。
