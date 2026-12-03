@@ -386,22 +386,21 @@ InvocationInput
 
 ### Phase 3 — Agent Runtime 与 Work / Execution 集成
 
-目标：Agent 能围绕持久化 Plan 执行工作，并可靠地报告进度。
+目标：Agent 围绕 Work 持续推进工作，并可靠地报告进度。
 
 工作：
-- Work Run 启动时解析 Agent、配置、授权和执行上下文。
-- Plan Task Attempt 创建和 Execution 启动之间建立明确事务/事件协议。
-- Agent 通过受控接口读取任务、更新进展、提交完成声明和证据。
-- Execution 完成事件由 Plan Coordinator 幂等消费。
+- Work 启动时解析 Agent、配置、授权和执行上下文。
+- 建立 Work / Task 与 Execution 的显式关联，不强制引入 Work Run 或 Task Attempt 层。
+- Agent 通过受控接口读取 Work、更新必要任务进度、提交完成声明和证据。
+- Execution 完成事件更新运行事实；Work 是否完成由业务验收规则决定。
 - Completion Claim 与 Verification 分离；高风险任务按策略要求验证。
-- 保留现有 Plan Approval Workflow，但明确它只是计划审批交互，不等于完整 Plan Runtime。
-- Todo 保持 Agent 侧轻量提醒；按已确认规则实现结束前提醒和恢复入口提醒。
+- Todo 保持轻量提醒；按已确认规则实现结束前提醒和恢复入口提醒。
 
 退出条件：
-- Task Attempt 可以跨多个 Execution / Delegation 延续。
-- 技术 Execution 结束不自动等于业务 Task 完成。
-- 完成声明、验证结果和最终 Task 状态可追溯。
-- Todo 不与 Plan Task 双重维护同一业务状态。
+- Work 可以跨多个 Execution / Delegation 延续。
+- 技术 Execution 结束不自动等于 Work 完成。
+- 完成声明、验证结果和最终 Work / Task 状态可追溯。
+- Todo 不与 Work Task 双重维护同一业务状态。
 
 ### Phase 4 — Conversation / Context Session Resolution
 
