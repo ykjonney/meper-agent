@@ -63,7 +63,7 @@
 |---|---|---|---|---|
 | GAP-01 | Goal 与长期目标管理 | Partial | Goal 与 Work、Routine 的边界和用户流程 | MVP 候选，待确认 |
 | GAP-02 | 主动服务与 Follow-up | Partial | 触发、频率、打扰控制、授权边界 | 后续优先 |
-| GAP-03 | Automation / Routine | Open | 定时、事件触发、执行历史和生命周期 | 后续优先 |
+| GAP-03 | Automation / Routine | Partial | Trigger 类型、统一 Event System、Routine Run 边界已有提案；生命周期、权限细节与 MVP 范围待评审 | 后续优先，范围待确认 |
 | GAP-04 | Context Management | Partial | 上下文组装、召回、压缩、恢复与预算 | MVP 基础能力 |
 | GAP-05 | Identity / Organization / Membership | Partial | 个人与组织身份、成员生命周期、权限关系 | MVP 基础能力 |
 | GAP-06 | Permission / Approval / Policy / Audit | Partial | 权限矩阵、授权生命周期、策略合并和审计体验 | MVP 基础能力 |
@@ -120,21 +120,27 @@ Work 解决一段持续工作的推进问题，但不能完整表达用户长期
 
 ### GAP-03：Automation / Routine
 
-**产品设计：Open；代码实现：Not Audited。**
+**产品设计：Partial；代码实现：Not Audited。**
 
-Routine 解决“什么条件下启动一次新的 Agent 工作”，不等于后台 Work，也不等于 Sandbox 后台 Shell Process。
+当前已形成统一 Event System 的架构提案：外部事件先进入平台统一接入、规范化、持久化和路由链路，再由平台按订阅与 Trigger 规则决定是否创建 Routine Run 并调度 Bot。Routine 解决“什么条件下启动一次新的 Agent 工作”，不等于后台 Work，也不等于 Sandbox 后台 Shell Process。
 
-待补齐：
-- 定时、周期性、一次性触发。
-- 外部事件与 Webhook 触发。
-- Routine 定义、触发记录、运行记录的边界。
-- 每次触发创建 Work，还是允许轻量直接 Execution。
-- 暂停、恢复、编辑、测试运行和停用。
-- 幂等、去重、并发重入、失败重试和死信处理。
-- 触发时使用的 Agent Version、Skill、权限和配置快照。
-- Routine 归属个人、Project 还是 Organization。
+已形成的设计方向：
+- Trigger 产品类型包括 Schedule、Event、Condition、Webhook / API、Manual / Conversational。
+- 区分 Connection、Event Subscription、Event、Trigger、Routine 和 Routine Run。
+- Event System 负责可靠接收、去重、路由、限流和分发；Bot 负责业务理解与行动决策。
+- Routine Run 是一次自动化触发运行记录，不强制创建 Work；简单事件响应可以直接完成。
+- Event 是外部状态变化信号，不是当前业务状态事实；重要动作前应重新读取 Provider 最新状态。
+- 一个事件可匹配多个 Routine；事件接收权限、资源读取权限和动作执行权限必须分别校验。
 
-建议先定义产品生命周期和权限模型，再实现调度器；不要先把已有定时任务能力等同于完整 Routine 产品。
+仍待补齐与评审：
+- Routine 生命周期、编辑后的配置快照及历史运行语义。
+- Routine 归属个人、Project 还是 Organization，以及 Connection 的共享和撤销规则。
+- 幂等、去重、并发重入、事件合并、乱序、重试、死信和受控重放策略。
+- Routine Run 与 Work 的关联基数，以及多 Bot 触发时的状态呈现。
+- 原始事件载荷的最小化存储、保留期限和隐私策略。
+- 首批 Provider、MVP 阶段范围与基础设施选型。
+
+详细设计见 [Automation / Routine 与统一 Event System](./automation-event-system-design.md)。该文档是 Product / Architecture Proposal；MVP 范围与技术选型尚未批准。
 
 ### GAP-04：Context Management
 
