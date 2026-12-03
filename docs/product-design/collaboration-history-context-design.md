@@ -4,7 +4,7 @@
 >
 > 本文定义团队协作历史如何成为 Agent 可理解、可检索、可追溯的事实基础，以及如何区分用户可见的协作历史与 Agent 实际使用、可按需压缩的工作上下文。
 >
-> 本文描述产品行为和信息边界，不规定具体数据库、索引、消息队列或上下文压缩算法。它也不代表相关能力已经在当前代码中实现。
+> 本文描述产品行为和信息边界，不规定具体数据库、索引、消息队列或上下文压缩算法。它也不代表相关能力已经在当前代码中实现。\n>\n> **Space 术语校准（2026-12-03）：** 本文中的频道/协作空间指消息交流与讨论上下文；它不等于用户可见的 Personal Space / Project Space 文件空间。Project Space 用于长期目录和文件管理；Conversation / Channel 保存交流历史。两者通过 Project 关联，但不能混为同一个 Space 对象。
 
 ## 1. 背景与目标
 
@@ -226,15 +226,15 @@ Agent 内部的分析步骤、工具调用、委派和执行状态保存在相�
 - Project 是跨 Conversation 的协作边界。
 - Conversation 是 Work 的唯一归属边界。
 - Execution 是运行边界。
-- Artifact 是结果事实边界。
+- Space 是长期文件归属与访问边界；Artifact 是未来可选的成果交付/发布抽象，不是 MVP 文件事实源。
 - Project Memory 是项目范围的长期知识。
-- 频道原始历史是频道交流的事实记录；Agent Context 是每次运行时基于历史构建、必要时压缩的工作上下文。
+- 频道原始历史是频道交流的事实记录；Agent Context 是每次运行时基于历史构建、必要时压缩的工作上下文。\n- Project Space 是长期文件空间，不是频道或聊天历史容器。
 
 Agent Session 表示一段连续的 Agent 协作过程，不是团队全部历史的容器，也不取代 Work。
 
 Collaboration History 是对不同领域事实的可追溯组织和检索视角，不应被实现为一个吞并 Message、Work、Execution、Decision 和 Artifact 的超级对象。
 
-Activity 可以提供跨领域时间线投影，但不能替代各领域自身的事实源。Audit Event 仍应保持独立的访问控制和保留策略。
+Activity 可以提供跨领域时间线投影，但不能替代各领域自身的事实源。Space 中的文件是长期保存的文件事实；未来 Artifact 可以引用这些文件形成正式交付。Audit Event 仍应保持独立的访问控制和保留策略。
 
 ## 9. 个人与团队的信息边界
 
