@@ -1,7 +1,8 @@
-# Workspace 设计（重设计版）
+# Workspace Runtime 实现说明（现状文档）
 
-> 本文是 workspace 层的唯一设计文档：域模型、双后端、环境感知、缺陷修复与
-> 待定决策。代码位于 `backend/packages/harness/src/agent_flow_harness/workspace/`
+> **文档边界（2026-12-03）：** 本文描述当前代码中的 WorkspaceLayout、Local/Cloud 路径策略和 Sandbox 接线，不再作为产品层 Space / 持久化存储的目标架构文档。目标设计以 [Space、Workspace、Storage 与 Sandbox 设计](./product-design/space-workspace-storage-design.md) 为准。当前实现仍需按目标架构逐步演进。
+>
+> 代码位于 `backend/packages/harness/src/agent_flow_harness/workspace/`
 > （策略）与 `backend/app/engine/tool/workspace.py`（宿主装配）。
 
 ## 1. 设计原则与职责切分
