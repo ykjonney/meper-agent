@@ -18,10 +18,10 @@
 | [Plan Runtime Integration](./plan-runtime-integration.md) | Task Revision、Task Attempt、Coordinator、Execution 集成、事件一致性与 Recovery 协议 | Proposed |
 | [Execution ↔ Plan Gap Analysis](./execution-plan-gap-analysis.md) | 现有 Execution 基础设施复用边界、旧 Task 迁移风险与 Plan Runtime 实施顺序 | Review |
 | [Plan Persistence & Transaction Design](./plan-persistence-transaction-design.md) | MongoDB Collection、事务边界、Plan Version 激活、Outbox / Inbox 与并发控制 | Proposed |
-| Collaboration Domain | Space、Conversation、Message、Proposal、Decision、Membership | Planned |
+| Conversation & Collaboration Domain | Conversation、Message、Proposal、Decision、Membership | Planned |
 | Work & Workflow Domain | Work、Assignment、Work Run、Interaction、Workflow/DAG | Planned |
-| Artifact Domain | 产物、版本、共享、审阅与生命周期 | Planned |
-| Workspace & Context | Personal Workspace、Project Workspace、Context Builder、Memory Scope | Planned |
+| Artifact / Delivery Domain | 未来成果发布、版本、审阅与交付能力（非 MVP 文件系统前提） | Deferred / Planned |
+| Space / Workspace / Storage | Personal Space、Project Space、挂载、持久化存储和 Sandbox 访问 | Baseline（详见专项设计） |
 | MVP 规格 | 用户流程、功能范围、验收标准与实施切分 | Planned |
 
 ## 当前基线说明
