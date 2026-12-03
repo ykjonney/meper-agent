@@ -21,11 +21,16 @@
 | Conversation & Collaboration Domain | Conversation、Message、Proposal、Decision、Membership | Planned |
 | Work & Workflow Domain | Work、Task、必要交互和 Workflow/DAG | Product Baseline / Evolving |
 | Artifact / Delivery Domain | 未来成果发布、版本、审阅与交付能力（非 MVP 文件系统前提） | Deferred / Planned |
-| [产品差距与待决议题](./product-gap-analysis.md) | 竞品观察、未决产品能力与阶段候选（不是已批准 MVP 范围） | Discussion Backlog |\n| [后台 Agent Execution](./background-agent-execution.md) | 后台 Agent Execution 与 Background Work 的产品行为 | Product Design |\n| [后台执行与取消](./background-execution-and-cancellation.md) | Execution 中断、后台化、取消与 Work 生命周期 | Product Design |\n| MVP 规格 | 用户流程、功能范围、验收标准与实施切分 | Planned |
+| [产品差距与待决议题](./product-gap-analysis.md) | 竞品观察、未决产品能力与阶段候选（不是已批准 MVP 范围） | Discussion Backlog |
+| [后台 Agent Execution](./background-agent-execution.md) | 后台 Agent Execution 与 Background Work 的产品行为 | Product Design |
+| [后台执行与取消](./background-execution-and-cancellation.md) | Execution 中断、后台化、取消与 Work 生命周期 | Product Design |
+| MVP 规格 | 用户流程、功能范围、验收标准与实施切分 | Planned |
 
 ## 当前基线说明
 
-2026-12-03 起，Work / Task 的产品边界以 [Work / Task Domain](./plan-domain.md) 为准；后台 Agent Execution 与 Sandbox 后台 Shell Process 是不同概念。Sandbox 后台进程的技术草案位于 [docs/sandbox-background-processes.md](../sandbox-background-processes.md)。\n\n2026-12-03 起，Personal Space / Project Space 作为用户可见的长期文件空间；Space、Workspace、Storage 与 Sandbox 的职责以 [Space / Workspace / Storage 设计](./space-workspace-storage-design.md) 为准。此前以 Artifact、Working Copy、Change Set 为 MVP 文件主模型的文档已调整为历史方案或未来增强能力。
+2026-12-03 起，Work / Task 的产品边界以 [Work / Task Domain](./plan-domain.md) 为准；后台 Agent Execution 与 Sandbox 后台 Shell Process 是不同概念。Sandbox 后台进程的技术草案位于 [docs/sandbox-background-processes.md](../sandbox-background-processes.md)。
+
+2026-12-03 起，Personal Space / Project Space 作为用户可见的长期文件空间；Space、Workspace、Storage 与 Sandbox 的职责以 [Space / Workspace / Storage 设计](./space-workspace-storage-design.md) 为准。此前以 Artifact、Working Copy、Change Set 为 MVP 文件主模型的文档已调整为历史方案或未来增强能力。
 
 ## 设计状态约定
 
