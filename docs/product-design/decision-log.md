@@ -26,9 +26,9 @@
 
 ### PD-004：产品核心体验由 Agent、Collaboration、Artifact 三项能力组成
 
-- **状态：Confirmed**
-- **决策：** 用户可感知的核心能力是 Agent 能力、协作能力和产物管理能力；Work 是三者之间的枢纽。
-- **影响：** 导航、领域拆分和 MVP 都应围绕完整工作闭环，而不是围绕底层技术组件组织。
+- **状态：Superseded（由 PD-049 替代）**
+- **历史方案：** 曾以 Agent、Collaboration、Artifact 三项能力作为产品核心表达。
+- **变更原因：** 当前产品定位更明确为 Personal Agent 体验，Personal Space / Project Space 承载长期文件工作；协作和成果管理是围绕 Agent 工作展开的能力，不再作为与 Personal Agent 并列的产品主入口。
 
 ### PD-005：MVP 聚焦核心闭环，但保留长期演进空间
 
@@ -347,3 +347,14 @@
   - 同时评估云托管 POSIX 文件服务、CephFS 等备选。
   - 不将 S3 bucket 直接视为完整 POSIX 工作目录。
   - 在验证完成前，不把 JuiceFS 写成已确认的基础设施选型。
+
+
+### PD-049：产品核心体验定位为 Personal Agent，企业能力作为环境与治理支撑
+
+- **状态：Confirmed**
+- **决策：** 产品核心体验是用户长期使用的 Personal Agent；同时面向企业环境提供组织身份、协作空间、权限、安全、审计和治理能力。
+- **影响：**
+  - Agent / Conversation 是主要交互入口，用户不必先创建 Project、Work 或 Workflow。
+  - 用户拥有默认 Primary / Personal Agent，并可创建独立专业 Agent。
+  - Personal Space / Project Space 承载长期文件工作。
+  - 企业能力保障个人 Agent 在组织环境中安全地访问共享资源和协作，不把产品主体验改造成传统项目管理或工作流平台。
