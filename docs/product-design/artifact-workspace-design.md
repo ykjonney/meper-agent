@@ -1,260 +1,286 @@
-# Artifact & Workspace 设计
+# Artifact 文件与多节点协作设计
 
-> 状态：**MVP Design Proposal（产品方向已讨论，待代码差距审查）**
+> 状态：**Proposed Design（产品方向待逐项确认）**
 >
-> 日期：2026-11-27
+> 日期：2026-12-03
 >
-> 本文将 Artifact 与 Workspace 的产品概念、MVP 行为和实现边界收敛为一份设计基线。它不是对现有代码实现状态的描述，也不意味着立即开始重构。
+> 本文修订此前以持久化 Workspace、WorkspaceBinding、WorkspaceRevision 为中心的设计。修订目标是从用户实际使用和多节点运行出发，保留必要能力，不为内部实现增加用户不需要理解的领域对象。
 
-## 1. 设计目标与原则
+## 1. 设计结论
 
-产品定位是以 Personal Agent 体验为核心、具备企业协作与治理能力的 Agent 产品。Workspace 是 Agent 持续工作的基础设施，文件管理服务于 Work 的执行和交付，不应演变为独立的复杂内容管理平台。
+**产品层以 Artifact 作为统一文件/成果对象；Project 或 User 决定访问归属；Execution 使用隔离的临时工作副本；正式修改通过版本检查后采纳。**
 
-设计原则：
+MVP 不单独建设持久化 Workspace 业务实体，也不要求用户理解 Workspace、Revision、Blob、CAS、Git 等技术概念。
 
-1. 用户只需要理解 Workspace、文件、成果、变更和版本。
-2. Workspace 持久化，独立于 Conversation、Work 和 Execution 生命周期。
-3. 系统内文件统一使用 Artifact 表示，不另建 WorkspaceFile 业务对象。
-4. MVP 不实现跨 Workspace 共享同一 Artifact；跨 Workspace 复用默认复制。
-5. 版本、快照和变更记录由 Runtime 管理，用户不需要手动 Commit。
-6. 只实现核心文件管理闭环，为未来扩展留接口，不提前实现复杂治理能力。
+用户实际看到的是：
+- 个人文件与成果；
+- Project 共享文件与成果；
+- Agent 正在修改的内容；
+- 修改是否已提交、是否冲突、是否需要确认；
+- 文件的当前版本和历史版本。
 
-## 2. 核心概念
+平台内部需要稳定 Artifact ID、不可变版本、共享持久化存储和原子提交检查，以支持多节点和并发执行。
 
-### 2.1 Workspace
+## 2. 产品使用模型
 
-持久化文件工作空间，定义文件组织边界和默认访问边界。
+### 2.1 文件放在哪里
 
-- 每个 User 有一个 Global Workspace。
-- Project 可以配置独立 Project Workspace。
-- Project 未配置时，其 Conversation 直接绑定 Global Workspace，不复制文件。
-- Conversation 默认有一个 Primary Workspace，可显式绑定 Additional Workspace。
-- 同一 Conversation 中的多个 Work 默认共享 Workspace。
-- Workspace 不属于 Session、Work 或 Execution。
-- Execution 使用 Workspace 时加载运行副本；运行目录不是持久化事实来源。
+文件按实际使用归属两类：
 
-### 2.2 Artifact
+- **Personal Artifact**：属于用户个人，默认只有用户及其授权 Agent 可访问。
+- **Project Artifact**：属于一个 Project，按 Project 成员权限访问。
 
-系统中统一的文件实体，包括用户上传、Agent 创建、临时文件、中间文件和最终交付文件。
+不要求用户先创建 Workspace 再放文件。个人 Agent 使用个人文件；Project Conversation / Project Work 在权限允许时使用 Project 文件。
 
-MVP 中 Artifact 归属于一个 Workspace。稳定 Artifact ID 用于引用该文件及其历史版本。Artifact 不因被 Work 作为成果引用而改变身份或归属。
+Project 未配置独立代码仓库或外部存储时，仍可直接使用平台管理的 Project Artifact。Git Repository 是可选的外部协作资源，不是 Project 文件系统的前提。
 
-Artifact 的核心元数据建议包括：
+### 2.2 个人成果发布到 Project
 
-- artifact_id
-- workspace_id
-- current_path
-- filename
-- mime_type
-- size
-- current_version_id
-- created_at / updated_at
-- created_by（user / agent / system）
-- deleted_at（软删除标记，可为空）
+发布不是把个人 Conversation、Work 或执行目录公开，也不是把原个人文件的权限直接改成项目共享。
 
-不为 Temporary、Intermediate、Persistent、Archived 建立独立实体或复杂状态机。文件是否为某个 Work 的交付成果，由 Work-Artifact 关联表达。
+发布时创建 Project 侧的 Artifact 和初始版本，记录来源 Artifact / Version。此后两边独立演进：
+- 个人文件后续修改不自动改变 Project 版本。
+- Project 文件后续修改不回写个人文件。
+- 用户再次发布时，明确选择发布新版本或形成新的项目成果。
 
-### 2.3 Artifact Version
+这样保持个人隐私边界，也避免两个权限域共享同一可写文件造成复杂授权。
 
-单个 Artifact 的不可变内容版本。
+### 2.3 文件夹与路径
 
-- 文件内容发生变化时创建新版本。
-- 版本引用 Content Blob（内容寻址存储）。
-- 记录创建时间、创建者/来源、内容 Hash、大小和 MIME Type。
-- 历史版本不可原地修改。
-- 恢复历史版本时创建一个新版本，内容可与旧版本相同。
+文件夹主要用于用户组织文件，不需要单独的 Folder 领域实体。MVP 可将路径作为 Artifact 在所属范围内的可变元数据，并以所属范围 + 规范化路径建立唯一约束。
 
-不采用 Git 式分支、Commit、Tag 或 Merge 模型。
+路径不是文件身份。重命名或移动不改变 Artifact ID，也不产生新的内容版本；操作应留下可追溯记录。
 
-### 2.4 Workspace Revision
+## 3. 最小领域模型
 
-Workspace 某一时刻的文件状态快照，描述路径、Artifact 和当前 Version 的映射。
+MVP 只需要以下持久化核心对象：
 
-- 每次成功提交一组 Workspace 文件变更后产生新 Revision。
-- Revision 与 Artifact Version 不同：前者描述整个 Workspace，后者描述单个文件内容。
-- Revision 是 Runtime 的一致性和恢复基础，不要求用户理解或手动操作。
+### 3.1 Artifact
 
-### 2.5 Change
+代表一份有稳定身份、可被引用的文件或成果。
 
-文件操作事实记录，用于 Change Viewer、追踪和审计。
+建议字段：
+- `artifact_id`
+- `scope_type`：`personal` / `project`
+- `scope_id`：user_id 或 project_id
+- `name`、`path`、`mime_type`
+- `current_version_id`
+- `created_by`、`created_at`、`updated_at`
+- `status`：active / trashed
 
-MVP 记录 create、update、rename、move、delete、restore 等操作。Change 不存储第二份文件内容；内容由 Artifact Version / Blob 管理。
+不另建 ProjectResource、WorkspaceFile、WorkspaceEntry 等同义文件对象。现有 FileRef 应优先演进或兼容为 Artifact 身份，避免两套文件实体长期并存。
 
-### 2.6 Work Result
+### 3.2 ArtifactVersion
 
-Work 与交付 Artifact 之间的关联，不是新的文件实体或文件存储。
+代表 Artifact 某一份不可变内容。
 
-Agent 明确声明交付文件，Runtime 验证文件存在后建立 Work-Artifact 关联。用户也可以从 Workspace Explorer 手动添加或移除成果关联。
+建议字段：
+- `version_id`、`artifact_id`
+- `content_key`（指向持久化存储中的不可变内容）
+- `sha256`、`size`、`mime_type`
+- `created_by`、`created_at`
+- `change_summary`（可选）
+- `source_execution_id` / `source_change_set_id`（可选来源）
 
-## 3. 文件操作语义
+正式版本不可原地覆盖。恢复旧版本时创建一个新版本并更新当前版本指针，而不是改写历史。
 
-| 操作 | MVP 行为 | 是否创建 Artifact Version |
-|---|---|---|
-| 创建文件 | 创建 Artifact 和初始 Version | 是（初始版本） |
-| 修改文件内容 | 更新当前 Version 指针并保留历史 | 是 |
-| 上传新文件 | 创建 Artifact 和初始 Version | 是（初始版本） |
-| 上传覆盖已有文件 | 明确提示覆盖或另存为；覆盖时创建新 Version | 覆盖时是 |
-| 重命名 | 更新路径/名称 | 否 |
-| Workspace 内移动 | 更新路径 | 否 |
-| 复制文件 | 创建新 Artifact，独立版本历史；Blob 可复用 | 新 Artifact 初始版本 |
-| 跨 Workspace 复用 | 复制到目标 Workspace，创建新 Artifact | 新 Artifact 初始版本 |
-| 删除 | 软删除并进入回收站 | 否 |
-| 恢复 | 恢复文件条目；必要时解决原路径冲突 | 通常否 |
-| 下载 | 下载当前或指定历史版本 | 否 |
+### 3.3 Change Set（仅用于相关的多文件修改）
 
-跨 Workspace Reference、跨 Workspace 版本同步、跨 Owner Move 和 Copy-on-Write 不属于 MVP。
+Change Set 是一组需要一起检查和采纳的文件修改，不是新的文件存储、Workspace 或 Work。
 
-## 4. 版本与并发规则
+只在多个文件存在依赖、需要保持一致时使用。单文件修改不必为了统一形式强制创建 Change Set。
 
-### 4.1 自动版本
+建议记录：
+- `change_set_id`
+- `scope_type` / `scope_id`
+- `created_by`、`source_work_id`、`source_execution_id`
+- 每个文件的 `artifact_id`、`base_version_id`、候选内容引用
+- 状态：draft / submitted / conflict / adopted / rejected / abandoned
+- 提交说明与处理结果
 
-Agent、用户和外部工具对文件内容的修改均由 Runtime 统一纳入版本管理。若内容 Hash 未变化，不创建重复版本。仅路径变化不创建 Artifact Version，但会记录 Change 并更新 Workspace Revision。
+Change Set 的候选内容在采纳前不改变 Artifact 当前版本。相互依赖的修改默认整体采纳；Agent 能证明部分修改互相独立时，可以拆成多个 Change Set。
 
-### 4.2 并发
+### 3.4 不作为独立业务对象的内容
 
-并发修改采用独立工作副本与乐观并发检查，详细产品行为见 [Project Artifact 与并发协作设计](./project-artifact-collaboration-design.md)。
+以下概念不作为 MVP 的持久化业务实体：
+- **Workspace**：保留为 Sandbox / Execution 的运行时工作目录概念，不作为用户文件的归属实体。
+- **WorkspaceBinding**：Conversation 的文件范围由其所属 User / Project 上下文解析；特殊跨范围访问通过显式授权或文件引用处理，不先建设通用 Binding 对象。
+- **WorkspaceEntry**：路径和 Artifact 关系直接保存在 Artifact 元数据中。
+- **WorkspaceRevision**：不维护整个目录树的全局快照；文件内容版本和必要的 Change Set 足以支持 MVP。
+- **ProjectResource**：不与 Artifact 重复建模。
+- **独立 Change 领域对象**：MVP 可通过 ArtifactVersion、路径变更记录和 Change Set 历史满足追踪，不先建设泛化事件对象。
 
-- 多 Session 并发读取允许。
-- 多人和多个 Agent 默认允许并行修改同一个 Artifact。
-- 每个修改者在独立 Working Copy 中修改，创建时记录基础 Artifact Version。
-- 提交时检查基础版本；版本已变化则保留候选修改，不覆盖当前正式版本，并进入冲突处理。
-- 不以 Workspace 全局锁作为默认并发方案。
-- 多文件且相互依赖的修改可以使用 Change Set 组织；同一一致性域内整体检查和采纳。
-- Workspace Revision / CAS 等运行时一致性机制属于实现策略，不能替代产品层的候选保留、冲突处理和采纳规则。
+若未来出现真正需要整体目录快照、复杂挂载或多范围组合工作区的用户场景，再引入相应模型，不预先实现。
 
-## 5. 删除与回收站
+## 4. Agent 和用户如何修改文件
 
-MVP 采用软删除：
+### 4.1 执行时使用独立工作副本
 
-- 删除后从当前文件列表隐藏。
-- 保留 Artifact 元数据、历史版本和 Change 记录。
-- 用户可从回收站恢复。
-- 永久删除是独立操作，并检查必要的引用和保留约束。
-- Blob 的物理清理由后台回收机制异步完成；共享 Blob 只有在不再被任何有效版本引用时才可清理。
+Agent 不直接修改共享正式版本。Runtime 为本次执行准备隔离的工作目录：
+- 从指定 Artifact 当前版本读取内容。
+- 记录本次修改的 Base Version。
+- Agent 在自己的 Sandbox / Execution 工作副本中读写。
+- 其他 Agent 或用户可以同时建立自己的副本。
 
-不引入复杂归档状态机或多级保留策略。
+工作副本是运行时文件，不等于新的 Artifact，也不自动成为项目共享内容。
 
-## 6. 用户可见入口
+### 4.2 提交候选
 
-四个入口是同一批 Artifact 的不同视图，不是四套文件系统。
+Agent 或用户提交修改时，Runtime 将候选内容写入持久化存储，再尝试更新正式版本。
 
-### 6.1 Work Results（Work 级）
+单文件提交的核心检查：
 
-展示当前 Work 明确声明的交付成果。提供预览、下载、查看说明，以及从 Workspace Explorer 添加/移除成果关联。
+`Artifact.current_version_id == submitted.base_version_id`
 
-没有成果时显示空状态和添加入口，不自动展示所有文件。
+- 相等：在权限检查通过后，以原子条件更新创建新 ArtifactVersion 并更新 current_version_id。
+- 不相等：不更新当前版本，候选内容保留，进入冲突处理。
+- 内容未变化：不创建重复内容版本。
+- 同一候选重复提交：使用幂等提交标识，避免重试创建重复版本。
 
-### 6.2 Workspace Explorer（Workspace 级）
+### 4.3 冲突处理
 
-展示当前 Workspace 的完整文件树，支持基础文件管理：浏览、预览、上传、下载、创建、重命名、移动、删除、恢复和查看版本历史。
+冲突后：
+1. 保留当前正式版本。
+2. 保留提交者的候选内容及 Base Version。
+3. 展示当前版本与候选版本的差异。
+4. 可由 Agent 生成合并候选，但不得将建议自动当作正式版本。
+5. 有相应权限的人确认采纳，或选择保留当前版本、另存为新 Artifact。
+6. 最终采纳前重新检查最新 current_version_id 和权限；若期间又有新版本，必须重新比较。
 
-### 6.3 Change Viewer（Work / Execution 级）
+按内容类型选择策略：
+- 文本/代码：提供 Diff；可生成自动合并候选，语义冲突需人工判断。
+- Office/结构化文件：未来由格式适配器提供结构化比较；MVP 可保留候选并人工选择。
+- 图片、PDF、视频及其他二进制：MVP 不承诺自动合并，提供版本选择或另存为新 Artifact。
 
-展示某个 Work 或执行范围内的文件新增、修改、删除、重命名和移动记录。文本类文件提供基础 Diff；二进制文件展示操作记录和版本信息。
+人和 Agent 使用同一套基础版本检查与候选保留规则。
 
-### 6.4 Artifact Library（用户级聚合视图）
+## 5. 多文件一致性与 Change Set
 
-统一查找和复用用户有权访问的 Workspace 文件：
+Change Set 仅在多个文件必须共同成立时使用。
 
-- 默认展示 Global Workspace。
-- 可以切换到指定 Project Workspace。
-- 支持跨 Workspace 搜索，结果标明所属 Workspace。
-- 选择其他 Workspace 的文件供当前 Work 使用时，复制到当前 Workspace。
-- Library 只是聚合视图，不是新的 Workspace 或存储位置。
+### 5.1 同一一致性范围
 
-## 7. Workspace 归属与访问
+若一组 Artifact 的元数据位于同一支持事务的数据库一致性范围：
+1. 先把候选内容上传为不可变对象。
+2. 在数据库事务中检查所有 Artifact 的 Base Version。
+3. 检查权限及必要审批。
+4. 全部检查通过后，一次性更新所有 current_version_id，并记录采纳结果。
+5. 事务失败时不更新任何正式版本；已上传但未被引用的候选对象由后台清理。
 
-MVP 不建设独立、复杂的文件级授权系统。
+### 5.2 跨存储或跨仓库
 
-- Global Workspace 由 User 管理。
-- Project Workspace 由 Project 管理。
-- 文件默认继承所属 Workspace 的访问边界。
-- 用户访问文件必须先有权访问 Workspace。
-- Agent 通过 Conversation 的 Workspace Binding 获得工作空间访问能力。
-- 跨 Workspace 复制后，目标 Artifact 按目标 Workspace 的访问边界管理。
-- 敏感文件操作继续接入统一 Action Governance。
+不承诺跨独立数据库、外部 Git Repository、Office 服务等进行分布式原子提交。
 
-暂缓文件级复杂 ACL、授权继承来源、分享链接、跨 Workspace 共享引用和数据血缘治理。
+此类工作应拆分为多个可独立采纳的 Change Set / 阶段，并清楚展示部分成功、待处理和失败状态。不要把分布式事务引入 MVP。
 
-## 8. 存储与运行时架构
+## 6. 多节点运行与存储
 
-- Metadata 存数据库。
-- 文件字节通过 Storage Provider 存储。
-- MVP 使用 Local Filesystem Backend；未来可扩展 Shared Filesystem / Object Storage。
-- Content Blob 使用内容寻址，Artifact Version 引用 Blob；相同字节可去重。
-- Workspace Revision 保存整体文件清单和版本映射。
-- Execution 节点上的 Runtime Workspace 是可重建副本，不是持久化事实来源。
-- 节点迁移、Execution 重试或 Runtime 重建不能导致已提交文件丢失。
+### 6.1 持久化事实不在执行节点本地
 
-Workspace Storage 与 Runtime Placement 分离。不要把某个 Worker 本地目录路径作为 Workspace 的持久化身份。
+多节点部署下：
+- 数据库保存 Artifact、Version、权限范围和当前版本指针。
+- 共享对象存储保存不可变文件内容。
+- Worker / Sandbox 本地磁盘只用于缓存、临时工作副本和运行中数据。
+- 不把本地绝对路径、容器路径或节点名称写成 Artifact 的持久化身份。
 
-## 9. MVP 范围
+MVP 可以使用现有 LocalFileStorage 支持开发和单节点运行；多节点生产部署必须配置所有 Worker 可访问的共享对象存储或等价共享持久化存储。仅有各节点本地磁盘不能满足跨节点恢复。
 
-### 实现
+### 6.2 节点迁移与故障恢复
 
-- Global / Project Workspace 及 Workspace Binding。
-- Workspace 持久化和 Storage Provider 抽象。
-- Artifact 与 Artifact Version。
-- 文件上传、下载、浏览和基础管理。
-- Workspace Revision 与 Change。
-- 自动版本、历史版本查看/下载/恢复。
-- 回收站与恢复。
-- 基础 Working Copy 和同文件冲突检测。
-- Work Results 与成果关联。
-- Workspace Explorer。
-- 基础 Change Viewer。
-- Artifact Library 的 Workspace 切换、搜索和跨 Workspace 复制。
+Execution 被调度到任意节点时，Runtime 根据 Artifact ID 和 Base Version 从共享存储准备工作副本。
 
-### 暂缓
+节点故障后：
+- 已采纳版本不受影响。
+- 已提交并持久化的候选内容可以在其他节点恢复处理。
+- 尚未持久化的临时修改可能丢失；长任务应在 Checkpoint / 提交边界持久化必要进展。
+- 恢复后重新检查 Base Version，不能假设原节点上的状态仍然有效。
 
-- 跨 Workspace Reference 和共享同一 Artifact。
-- 跨 Workspace 版本同步、合并和 Copy-on-Write。
-- 跨 Owner Move / 所有权转移流程。
-- 复杂文件级 ACL、分享链接和外部协作。
-- 在线 Office 编辑和多人实时协同编辑。
-- Git 式分支、Commit、Merge。
-- 复杂 Artifact 生命周期状态机。
-- 高级数据血缘与企业内容治理。
+不需要 Workspace 固定绑定某个 Worker，也不需要先建设复杂的 Workspace Placement / Migration 业务模型。
 
-“暂缓”表示不纳入当前 MVP，不代表产品永久不做。
+### 6.3 提交并发安全
 
-## 10. 实施阶段建议
+单文件提交依赖数据库条件更新（CAS）或等价原子操作，不依赖进程内锁或某个节点的文件锁。
 
-1. **代码盘点与差距确认**：检查现有 Workspace、File Library、Storage、Session 生命周期和 Execution 资源绑定，形成迁移与兼容方案。
-2. **统一文件模型**：建立 Artifact / Version，明确现有 FileRef 的复用、演进或兼容方式。
-3. **Workspace 持久化改造**：从 Session 级目录过渡到 Workspace 资源及 Binding；确保删除 Session 不误删 Workspace。
-4. **版本与变更**：接入 Blob、Artifact Version、Workspace Revision、Change、冲突检测和回收站。
-5. **Work 集成**：建立 Work Results 关联与 Agent 成果声明协议。
-6. **用户体验**：实现 Explorer、Change Viewer 和 Artifact Library。
+多文件 Change Set 在同一事务域内使用数据库事务和条件检查。对象存储写入采用不可变 key；先上传候选对象、后提交元数据引用，失败产生的孤儿对象可异步清理。
 
-阶段顺序是建议；具体拆分需以代码审查结果为准。
+现有 `file_mutation_lock` 继续保护单个执行副本内的物理文件读改写，不承担跨节点 Artifact 版本竞争控制。
 
-## 11. 现有实现审查关注点
+### 6.4 Storage Provider
 
-审查现有代码时重点回答：
+保留现有 FileStorage 抽象并渐进扩展：
+- Local filesystem：开发和单节点部署。
+- Shared object storage：多节点生产部署。
+- Future provider：按实际需求扩展。
 
-- 当前 Workspace 目录是否仍以 user_id/session_id 为身份？如何兼容迁移？
-- FileRef / FileUsage 能否演进为 Artifact / 引用关系，避免重复文件系统？
-- FileStorage 是否已具备 Storage Provider 所需接口？
-- input / output / tmp 目录角色如何映射到统一 Artifact？是否需要保留环境语义但取消业务对象差异？
-- Session 删除是否会清理应当持久化的 Workspace？
-- Workflow Task Workspace 与新的 Work / Conversation / Workspace 关系如何区分？
-- Execution ResourceBinding 是否能显式关联 workspace_id / revision，而不依赖路径推断？
-- 当前文件操作如何产生可追溯 Change，如何确保 Agent、用户和外部工具走统一提交路径？
-- 现有 local workspace 模式如何纳入统一 Workspace 身份和安全边界？
+业务层只使用 Artifact ID / Version ID，不依赖 Provider 的物理路径。Storage key 由服务端生成，不接受用户路径直接拼接。
 
-审查结果应区分：可复用、需调整、需新增、可淘汰；不预设必须整体重写。
+## 7. 权限与可见性
 
-## 12. 关键领域边界
+- 访问 Personal Artifact 需要个人资源权限。
+- 访问 Project Artifact 需要 Project 成员权限及对应资源操作权限。
+- Agent 执行时携带明确的用户/Agent/Project 授权上下文。
+- 创建工作副本时检查读取权限；提交时重新检查写入和采纳权限。
+- Work 负责人不自动获得所有 Artifact 的写入或采纳权限。
+- Agent 可以提出合并候选；最终采纳由策略允许的主体完成。
+- 权限撤销后，新的读取和提交必须重新检查；不能因旧工作副本存在而继续获得访问权。
 
-- Project：跨 Conversation 的协作边界。
-- Conversation：Work 的唯一归属边界。
-- Work：任务、计划与交付成果的归属。
-- Workspace：持久化文件工作空间。
-- Artifact：统一文件实体。
-- Artifact Version：单文件内容历史。
-- Workspace Revision：整体文件状态快照。
-- Change：文件操作事实。
-- Execution：运行边界，使用 Workspace 的临时运行副本。
+MVP 不建设复杂文件级 ACL、任意跨 Project 共享引用和自动权限继承图。
 
-本文是 Artifact & Workspace 的 MVP 设计基线。若代码审查发现真实需求或技术约束与本文冲突，应先记录差异并讨论，再修改设计或实施，不应在实现中暗自增加新的业务抽象。
+## 8. 与现有代码的演进
+
+| 现有代码 | 建议 |
+|---|---|
+| `FileRef` | 优先演进为 Artifact 身份，保留稳定 file_id 的兼容映射 |
+| `FileUsage` | 保留为文件消费者引用/生命周期依据，不等同于权限授权 |
+| `FileService` | 继续作为统一入口，逐步增加 Version 和条件提交 |
+| `FileStorage` | 保留接口，增加不可变内容写入/读取能力 |
+| `WorkspaceManager` | 保留为 Session / Task / Execution Sandbox 目录管理，不作为持久化文件归属服务 |
+| `WorkspaceLayout` | 保留 Sandbox 路径、安全边界和读写角色语义 |
+| `file_mutation_lock` | 保留执行副本内的物理文件并发保护 |
+| `ResourceBinding` | 继续绑定 Execution 运行资源；只在恢复确有需要时记录 Artifact / Base Version 引用，不把整个文件领域塞进 Binding |
+
+迁移期间不能同时让旧 FileRef CRUD 和新 Artifact Version 提交路径各自成为事实来源。必须逐步切换所有上传、下载、消息附件、Workflow 输出和 Agent 文件工具，确保读写入口统一。
+
+## 9. MVP 实施顺序
+
+1. **统一文件身份**：确认 FileRef 兼容迁移为 Artifact，明确 Personal / Project scope。
+2. **共享持久化存储**：在保留 Local provider 的同时，定义并验证多节点共享 Storage Provider；明确节点本地盘仅为临时盘/缓存。
+3. **不可变版本**：引入 ArtifactVersion，所有内容修改通过新版本，不原地覆盖。
+4. **原子提交**：建立 Base Version 检查和数据库条件更新；先完成单文件并发闭环。
+5. **执行副本**：让 Agent 在隔离 Sandbox 副本中修改，提交时产生候选；支持候选持久化与跨节点恢复。
+6. **冲突体验**：展示当前版本、Base Version、候选内容和 Diff；支持保留、合并候选、另存。
+7. **多文件 Change Set**：只在单文件流程稳定后，实现同一数据库一致性范围内的整体采纳。
+8. **Project UI 接入**：把模拟冲突入口替换为真实提交失败事件和服务端状态。
+
+## 10. 明确暂缓
+
+- 通用持久化 Workspace / WorkspaceBinding / WorkspaceRevision 聚合。
+- 跨 Workspace 共享同一可写 Artifact。
+- 跨数据库或跨外部仓库分布式原子提交。
+- 所有文件格式的自动合并。
+- 在线 Office 实时协同编辑。
+- 完整 Git Branch / Commit 产品抽象。
+- 文件级复杂 ACL、分享链接和企业内容治理。
+- Workspace 固定节点、迁移编排和全局分布式锁。
+
+暂缓不代表产品永久不做；只有真实场景证明必要时再引入。
+
+## 11. 需要后续验证的产品问题
+
+1. Personal Artifact 发布到 Project 时，是否总是复制为独立项目 Artifact，还是某些明确授权场景允许引用原文件。
+2. Project 内普通文件的默认可见范围是否始终为全体项目成员，是否需要少量受限文件能力。
+3. 用户手动编辑文件时，MVP 是通过下载后上传新版本，还是提供平台内编辑器。
+4. Work 负责人、资源写入者与最终采纳者不同的场景，默认如何提示和授权。
+5. 哪些文件类型值得在 MVP 提供真实 Diff，而不仅是版本选择。
+
+## 12. 核心边界
+
+- Project / User：决定文件的产品归属和访问范围。
+- Artifact：稳定的文件/成果身份。
+- ArtifactVersion：不可变内容版本。
+- Change Set：可选的多文件一致性提交单元。
+- Work：目标、计划、负责人和验收。
+- Execution / Sandbox：运行边界和临时工作副本。
+- Storage Provider：持久化字节的基础设施。
+
+**产品不要求用户管理 Workspace；运行时可以有 Workspace 目录，但文件身份、权限和持久化事实由 Artifact 模型负责。**
