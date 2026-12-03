@@ -8,7 +8,7 @@
 
 ## 1. Domain Purpose
 
-Agent Domain 管理可被创建、配置、发布、授权、使用和委派的 Agent Definition。它定义 Agent 是谁、由谁拥有、具备什么能力、如何被使用，以及允许建立哪些委派关系。
+Agent Domain 管理可被创建、配置、发布、授权、使用和委派的 Agent Definition。产品体验以用户的 Primary / Personal Agent 为默认入口，同时允许创建独立专业 Agent。Agent Domain 定义 Agent 是谁、由谁拥有、具备什么能力、如何被使用，以及允许建立哪些委派关系。
 
 Agent Domain 不负责承载某次实际执行。一次 Work 中的执行状态、上下文、检查点和恢复信息属于 Execution Domain；委派的运行时关系也属于 Execution Domain。
 
@@ -19,7 +19,7 @@ Agent Domain 不负责承载某次实际执行。一次 Work 中的执行状态�
 - **Agent Access** 表达主体对 Agent 的访问权限。
 - **Delegation Binding** 表达一个 Agent 被配置为可委派给哪些目标 Agent。
 - **Delegation** 表达一次实际发生的委派，属于运行时执行记录。
-- **Worker Execution** 表达某个 Agent 在一次 Work Run 中的实际执行。
+- **Agent Execution** 表达某个 Agent 在一次 Work 中的实际执行；具体运行身份和状态由 Execution Domain 管理。
 
 ## 2. Agent Identity, Ownership and Access
 
@@ -70,6 +70,19 @@ Agent 在 Space 中创建时，默认 Owner 为当前用户；在 Space 中创�
 - User：按授权使用 Agent，不默认修改其定义。
 
 具体操作仍需结合组织策略和资源权限检查。此处的 Agent Access 不替代 Tool / Resource Authorization。
+
+### 2.5 Primary / Personal Agent 与专业 Agent
+
+**Confirmed：** 每个用户有一个默认 Primary / Personal Agent，作为用户长期使用的主要助手入口。用户可以创建多个独立专业 Agent。
+
+- Primary Agent 是默认交互入口，负责理解用户意图、维护适用的个人上下文，并在授权范围内调用专业 Agent。
+- 专业 Agent 有自己的身份、配置、Conversation 和 Memory；用户可以直接与专业 Agent 交互，也可以授权 Primary Agent 调用。
+- 专业 Agent 不是 Primary Agent 的子对象；它有自己的 Owner、Access 和生命周期。
+- 用户可以为 Agent 配置显式 Delegation Binding。Primary Agent 不因“知道某个 Agent 存在”就自动获得调用权限。
+- MVP 不要求运行时动态发现任意 Agent；可委派目标来自平台提供的通用 Agent 和用户/组织显式绑定的 Agent。
+- Agent 调用默认需要授权；平台在每次委派时重新检查访问权限、Work 范围、组织策略和能力边界。
+
+Primary / Specialist 是产品角色与默认使用方式，不应演化为两套不兼容的 Agent 实现或固定 Agent Type 枚举。
 
 ## 3. Agent Definition and Version
 
@@ -142,18 +155,17 @@ Run State 属于 Execution State，不应与长期 Memory 混为一谈。Convers
 
 检索必须先执行访问控制，不能先检索所有内容再依赖 Prompt 过滤。Memory Promotion 到更广作用域需要明确授权或治理流程。
 
-## 6. Agent Participation
+## 6. Agent 在 Conversation、Project 与 Space 中的使用
 
-Agent 可以作为参与者加入 Collaboration Space、Project 等协作上下文。
+Agent 可以被用户直接选用，也可以在授权范围内参与 Project Work 或访问 Space 文件。Agent 的使用关系不应依赖一个通用 Collaboration Space Participation 对象。
 
-Agent Participation 是局部参与配置，不创建新的 Agent Definition，也不等于权限授予。Participation 可以表达：
+- Agent 与 Conversation 的关系表达该 Agent 在该会话中的交互身份和上下文边界。
+- Agent 访问 Project 或 Space 文件时，必须经过资源权限检查；加入 Project 或被绑定为专业 Agent 不自动获得所有文件权限。
+- Project 成员可以授权特定 Agent 访问 Project Space；授权范围应能限制到必要资源。
+- Agent 可在不同 Conversation 中使用同一个 Definition，但不同 Conversation 的私人历史和上下文默认隔离。
+- 如果未来需要 Agent 在 Project 中持续订阅事件、主动通知或承担固定职责，可增加轻量 Participation / Subscription 能力；这不是 MVP 文件空间或 Agent 使用的前置条件。
 
-- Role：在当前上下文中的参与角色。
-- Responsibilities：局部职责。
-- Subscriptions：关注的主题或事件。
-- Participation Policy：主动发言、总结和通知的行为约束。
-
-同一个 Agent 可以在多个 Space 以不同 Participation 参与，也可以不加入任何 Space 而直接承担 Work。
+Conversation 是 Work 的唯一归属边界；Agent 是可参与执行的身份，不改变 Work Owner Conversation。
 
 ## 7. Delegation Configuration
 
@@ -226,23 +238,23 @@ Work
       ├── Worker Execution: Coding Agent
       │     ├── Local Plan
       │     └── Delegation
-      │           └── Worker Execution: Review Agent
-      └── Worker Execution: Research Agent
+      │           └── Agent Execution: Review Agent
+      └── Agent Execution: Research Agent
 ```
 
 对象职责：
 
 - Work：用户级工作目标。
-- Work Run：一次 Work 执行过程。
-- Worker Execution：一个 Agent 在该 Work Run 中的一次实际执行。
+- Work：用户级持续工作目标及其计划/任务状态。
+- Agent Execution：某个 Agent 在一次 Work 中的一次实际运行，由 Execution Domain 承载。
 - Delegation：父 Worker Execution 到子 Worker Execution 的一次委派关系。
-- Local Plan：某个 Worker Execution 自己的专业执行计划。
+- Local Plan：Agent 为局部工作形成的内部计划；MVP 不要求将其建成独立持久化领域对象。
 
 一个 Delegation 默认不创建新的 Work。只有当委派任务需要独立业务生命周期、单独负责人、独立交付或跨团队追踪时，才考虑创建独立子 Work。
 
 ### 8.1 Delegation Context Package
 
-子 Agent 不应自动继承父 Agent 的完整对话历史、Memory 或全部权限。父 Agent 应提供最小必要的结构化上下文：
+子 Agent 不应自动继承父 Agent 的完整对话历史、Memory 或全部权限。父 Agent 应提供完成委派所需的最小上下文：
 
 - Objective / Task Instructions
 - Input Artifacts
@@ -340,7 +352,7 @@ Delegation 应保存创建时的 Binding Reference、目标 Agent Version、授�
 - Agent Studio 支持显式 Delegation Binding。
 - Binding 支持 Purpose、Enabled、Latest Published / Pinned Version。
 - Agent 在已绑定目标中自主选择是否委派。
-- Delegation 创建独立 Worker Execution，具备独立 Session、状态和恢复信息。
+- Delegation 创建独立 Agent Execution，具备独立运行状态和恢复信息；具体 Session / Context 机制由 Conversation 与 Execution 设计决定。
 - 结构化 Context Package、权限重新计算、版本固定和审计。
 - 有限委派层级、基础并发/预算约束和循环检测。
 
