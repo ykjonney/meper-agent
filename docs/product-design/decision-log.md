@@ -255,3 +255,34 @@
 - 决策变化时保留原记录，更新状态为 Superseded 或 Rejected，并链接替代决策。
 - 重要决策必须记录背景、备选方案、理由、影响范围和迁移要求。
 - 实现阶段发现领域冲突时，先回到决策记录修订，再修改实现；不要只在代码中形成隐式产品规则。
+
+
+### PD-041：Artifact 是统一文件身份，Project / User 决定归属
+
+- **状态：Proposed**
+- **建议：** 产品层统一使用 Artifact 表示个人文件和项目共享文件。Artifact 通过 `scope_type / scope_id` 归属 User 或 Project；不额外建立 ProjectResource、WorkspaceFile、WorkspaceEntry 等同义文件实体。个人成果发布到 Project 时，默认创建项目侧独立 Artifact / Version，并保留来源关系，双方后续独立演进。
+- **影响：**
+  - 用户直接在个人文件或 Project 文件中工作，不需要先创建或选择 Workspace。
+  - Conversation 根据所属 User / Project 上下文解析可访问文件范围；跨范围访问需要明确授权。
+  - 文件夹路径是 Artifact 的可变组织元数据，不是文件身份。
+  - 现有 FileRef 优先演进或兼容为 Artifact，避免两套文件实体。
+
+### PD-042：Workspace 保留为运行时目录，不作为 MVP 持久化文件业务实体
+
+- **状态：Proposed**
+- **建议：** Workspace 作为 Sandbox / Execution 中的运行时工作目录概念继续存在；MVP 不新增通用持久化 Workspace、WorkspaceBinding、WorkspaceEntry、WorkspaceRevision 业务对象。执行节点的临时工作副本不是持久化事实来源。
+- **影响：**
+  - Artifact / ArtifactVersion 负责文件身份和持久化事实。
+  - Conversation 的文件访问范围从 User / Project 上下文解析，不额外维护通用 Workspace Binding。
+  - Worker 本地路径只用于运行时，不作为持久化 ID 或跨节点定位方式。
+  - 如果未来真实场景需要目录级快照、挂载或多个持久化文件范围组合，再单独引入相应模型。
+
+### PD-043：Artifact 内容采用不可变版本与跨节点共享存储
+
+- **状态：Proposed**
+- **建议：** Artifact 内容修改生成新的不可变 ArtifactVersion；正式提交通过数据库条件更新检查 Base Version。数据库保存 Artifact 元数据和当前版本指针，持久化 Storage Provider 保存不可变内容；Worker 本地磁盘仅用于缓存和临时副本。
+- **影响：**
+  - 多节点提交不依赖进程内锁或节点本地文件锁，而依赖数据库 CAS / 等价原子条件更新。
+  - 单文件冲突时保留候选，不覆盖当前版本。
+  - 同一一致性范围内的多文件修改可通过 Change Set 和数据库事务整体采纳；跨独立存储域不承诺分布式原子提交。
+  - 现有 FileStorage、FileService、FileRef、FileUsage、WorkspaceManager 和 ResourceBinding 渐进演进，不全面重写。
