@@ -5,6 +5,8 @@
 > 本文把产品战略与 Agent Domain 放到同一张业务对象关系图中，明确 Organization、Project、Collaboration Space、Work、Agent、Execution 和 Artifact 的职责边界。
 >
 > 本文是目标产品领域模型，不是当前代码实现说明。与既有执行架构提案的关系见 §8。
+>
+> **基线校准提示（2026-12-03）：** 本文部分早期章节仍沿用 Collaboration Space / Artifact 中心模型。当前用户可见文件空间已调整为 Personal Space / Project Space；Space、Workspace、Storage、Sandbox 的权威边界以 [Space / Workspace / Storage 设计](./space-workspace-storage-design.md) 为准。本文中的 Artifact / Working Copy / Change Set 仅作为未来成果管理与并发协作能力，不是 MVP 文件系统前提。
 
 ## 1. Modeling Principles
 
