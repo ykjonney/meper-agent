@@ -1,12 +1,12 @@
-# Architecture Proposal：统一执行对象模型与恢复协议（Issue #64）
+# Historical Architecture Proposal：统一执行对象模型与恢复协议（Issue #64）
 
-> 状态：**修订草案，待评审**
+> 状态：**Historical Technical Proposal / Re-evaluation Required**（历史技术提案；不作为当前产品领域模型或 MVP 实施基线）
 >
 > 目标分支：`dev`
 >
 > 关联 Issues：[#64](https://github.com/ykjonney/meper-agent/issues/64)、[#65](https://github.com/ykjonney/meper-agent/issues/65)、[#66、#67、#68、#70、#71、#72](https://github.com/ykjonney/meper-agent/issues)
 >
-> 本文定义 Agent、Workflow、Chat 和 Subagent 共用的执行对象模型、状态归属、恢复协议及其与调度、事件、工具副作用、资源生命周期的边界。本文是架构约束，不是要求一次性实现所有组件。
+> 本文记录 2026-11 阶段围绕 Agent、Workflow、Chat 和 Subagent 的统一执行对象模型与恢复协议提案。当前 Work / Task / Conversation 领域模型已调整，本文的 Task 归属、Execution 关联和实施要求必须重新评估；不得将本文视为当前架构约束。
 
 ---
 
@@ -16,7 +16,7 @@
 
 1. **Task 与 Execution 分离。** Task 保留为用户可见的业务任务；Execution 表示一次逻辑执行。执行进度、恢复点、事件和资源关联不再由 Task 承载。
 2. **区分 Execution、Execution Attempt 和 Worker Lease。** Worker 崩溃后由新 Worker 接管同一个 Execution，不因此创建新的业务 Attempt；业务级整体重试才创建新的 Execution。
-3. **引入统一执行对象。** 核心对象为 Execution、Step、Checkpoint Manifest、Execution Event、ToolInvocation、ResourceBinding；Lease 是 Execution 的所有权记录。配置快照通过 `config_snapshot_ref` 关联。
+3. **引入统一执行对象。** 历史提案中的核心对象为 Execution、Step、Checkpoint Manifest、Execution Event、ToolInvocation、ResourceBinding；Lease 是 Execution 的所有权记录。是否需要全部独立持久化对象，须按当前 Runtime 需求重新评估。配置快照通过 `config_snapshot_ref` 关联。
 4. **Execution Lease 与 fencing token 统一保护执行写入。** token 归属 Execution，不归属 Task。所有可能改变执行事实的写入都必须校验当前 token。
 5. **恢复以 Execution 为协调边界，以 Step/Checkpoint 为精确恢复位置。** “Execution 边界恢复”不意味着从头重跑整个 Execution；已提交 Step 和副作用不得被无条件重复执行。
 6. **ToolInvocation 账本显式处理 UNKNOWN。** 本地记录为进行中，不代表外部副作用没有发生。结果不确定时必须核对外部状态、使用稳定幂等键，或进入人工/风险处理，禁止默认盲目重试。
@@ -849,3 +849,10 @@ Session 负责对话上下文，Execution 负责单轮运行状态。LangGraph t
 ---
 
 **评审建议：** 本文作为 #64 的统一架构基线。完成对象模型、Fencing、ToolInvocation UNKNOWN、Checkpoint Manifest 一致性和 MongoDB 事务约束的评审后，再启动 #65/#67/#71 的核心实现；各 Issue 不应自行改变本文定义的执行身份、状态归属和恢复语义。
+
+
+## 当前基线覆盖说明（2026-12-03）
+
+当前产品领域模型已明确 Work、Task、Conversation 和 Execution 的职责边界。本文早期的 `Task -> Execution` 关系图、Task 作为业务任务的定义、ExecutionAttempt / Step Attempt 对象层级，以及基于旧 Workflow Engine 的迁移计划，均属于历史提案，不能直接用于新模型的实现。
+
+仍值得重新评估、但不因本文而自动批准的技术主题包括：Execution Lease 与 fencing、Worker 崩溃接管、Checkpoint 精确恢复、ToolInvocation UNKNOWN 与副作用核对、Execution Event 事实记录、ResourceBinding 与 Sandbox 资源生命周期隔离。这些能力应在当前 Work / Execution 边界下单独形成技术决策。
