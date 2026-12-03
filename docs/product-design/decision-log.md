@@ -80,9 +80,9 @@
 
 ### PD-013：Personal Workspace 是独立工作环境
 
-- **状态：Proposed**
-- **决策：** Personal Workspace 不等于个人聊天窗口，也不等于 Collaboration Space；它承载个人 Work、Interaction、Artifact、Agent 和会话入口。
-- **影响：** 个人可不创建 Project/Space 就发起 Work；与团队协作的连接通过显式关联和授权完成。
+- **状态：Superseded（由 PD-044、PD-045 替代）**
+- **历史方案：** 曾建议 Personal Workspace 作为承载个人 Work、Interaction、Artifact、Agent 和会话入口的独立工作环境。
+- **变更原因：** 当前产品模型明确采用 Personal Space / Project Space 作为用户可见的长期文件工作空间；Conversation、Work 和 Agent 仍按各自领域边界管理，不再把它们合并为一个 Personal Workspace 聚合对象。
 
 ### PD-014：Agent 委派采用显式绑定，不要求动态发现
 
@@ -196,7 +196,7 @@
 
 ### PD-038：Project Artifact 默认采用独立工作副本与乐观并发控制
 
-- **状态：Confirmed（核心原则） / Proposed（具体实现策略）**
+- **状态：Deferred（MVP 暂缓；作为未来增强方案保留）**
 - **决策：** 多人和多个 Agent 默认允许并行修改同一个 Project Artifact；每个修改者在独立 Working Copy 中工作，创建时记录基础 Artifact Version。提交时检查基础版本，若当前版本已变化，则保留候选修改、不覆盖当前正式版本，并进入冲突处理。
 - **影响：**
   - 不以文件全局锁作为默认并发策略。
@@ -208,7 +208,7 @@
 
 ### PD-039：Work 可分阶段提交，相关多文件修改使用 Change Set 组织
 
-- **状态：Confirmed（核心方向） / Proposed（边界细节）**
+- **状态：Deferred（MVP 暂缓；作为未来增强方案保留）**
 - **决策：** Work 不必等到完成才能提交成果，可以在执行过程中分阶段采纳修改。多个相互依赖的文件修改可以组织为 Change Set，默认整体检查和采纳；若 Agent 能确认部分修改独立且没有依赖关系，可以在提交前拆分为多个 Change Set 分别处理。
 - **影响：**
   - 一个 Work 可以产生多个 Change Set。
@@ -259,7 +259,7 @@
 
 ### PD-041：Artifact 是统一文件身份，Project / User 决定归属
 
-- **状态：Proposed**
+- **状态：Superseded（由 PD-044 替代）**
 - **建议：** 产品层统一使用 Artifact 表示个人文件和项目共享文件。Artifact 通过 `scope_type / scope_id` 归属 User 或 Project；不额外建立 ProjectResource、WorkspaceFile、WorkspaceEntry 等同义文件实体。个人成果发布到 Project 时，默认创建项目侧独立 Artifact / Version，并保留来源关系，双方后续独立演进。
 - **影响：**
   - 用户直接在个人文件或 Project 文件中工作，不需要先创建或选择 Workspace。
@@ -269,7 +269,7 @@
 
 ### PD-042：Workspace 保留为运行时目录，不作为 MVP 持久化文件业务实体
 
-- **状态：Proposed**
+- **状态：Superseded（由 PD-045 替代）**
 - **建议：** Workspace 作为 Sandbox / Execution 中的运行时工作目录概念继续存在；MVP 不新增通用持久化 Workspace、WorkspaceBinding、WorkspaceEntry、WorkspaceRevision 业务对象。执行节点的临时工作副本不是持久化事实来源。
 - **影响：**
   - Artifact / ArtifactVersion 负责文件身份和持久化事实。
@@ -279,10 +279,62 @@
 
 ### PD-043：Artifact 内容采用不可变版本与跨节点共享存储
 
-- **状态：Proposed**
+- **状态：Superseded（由 PD-046、PD-047 替代；版本体系作为未来增强保留）**
 - **建议：** Artifact 内容修改生成新的不可变 ArtifactVersion；正式提交通过数据库条件更新检查 Base Version。数据库保存 Artifact 元数据和当前版本指针，持久化 Storage Provider 保存不可变内容；Worker 本地磁盘仅用于缓存和临时副本。
 - **影响：**
   - 多节点提交不依赖进程内锁或节点本地文件锁，而依赖数据库 CAS / 等价原子条件更新。
   - 单文件冲突时保留候选，不覆盖当前版本。
   - 同一一致性范围内的多文件修改可通过 Change Set 和数据库事务整体采纳；跨独立存储域不承诺分布式原子提交。
   - 现有 FileStorage、FileService、FileRef、FileUsage、WorkspaceManager 和 ResourceBinding 渐进演进，不全面重写。
+
+
+### PD-044：Personal Space 与 Project Space 是用户可见的长期工作空间
+
+- **状态：Confirmed**
+- **决策：** 产品提供 Personal Space 和 Project Space。Space 是用户与 Agent 可以长期工作的文件空间，用户可以像管理普通目录一样浏览、上传、下载、创建、编辑、移动和删除文件。
+- **影响：**
+  - Personal Space 默认属于用户个人，Project Space 属于项目共享范围。
+  - 多个 Conversation / Work 可以在授权范围内持续访问同一 Space。
+  - Project 是跨 Conversation 的协作边界；Conversation 仍是 Work 的唯一归属边界。
+  - 用户不需要理解 Artifact 才能管理文件；Artifact 可以作为未来交付、发布和审阅能力的抽象，但不是 MVP 文件系统前提。
+  - 写入 Space 的内容长期保存；仅留在 Sandbox 临时目录的内容按 Runtime 生命周期处理。
+
+### PD-045：Workspace 是 Space 的访问/工作能力，Storage 与 Sandbox 分离
+
+- **状态：Confirmed（概念边界） / Proposed（具体 Provider 与协议）**
+- **决策：** Workspace 不是 Worker 本机目录，也不是单次 Execution 的临时目录；它是访问和操作 Space 文件的工作能力/接口。Storage 提供长期持久化，Sandbox 提供隔离执行环境。
+- **影响：**
+  - Space 长期存在；Sandbox 可销毁和重建。
+  - Worker 本地盘只能用于缓存和临时数据，不是唯一持久化来源。
+  - Sandbox 只挂载被授权的 Space 或子目录，不获得 Storage 凭证或宿主机根目录。
+  - 大目录快速挂载是建立文件系统视图并按需加载，不意味着复制整个目录。
+
+### PD-046：MVP 直接共享 Space，采用 Space 级单写多读
+
+- **状态：Confirmed（MVP 策略）**
+- **决策：** MVP 中 Sandbox 直接读写授权 Space，成功写入即持久化；不建设完整 Working Copy、Base Version、Candidate、Change Set、Diff / Merge 流程。同一 Space 同一时间最多一个活跃写入任务，允许多个只读任务。
+- **影响：**
+  - 用户 UI 的直接编辑也必须纳入同一写入协调范围。
+  - 写入协调必须跨 Worker，不能依赖进程内锁。
+  - 不支持同一 Space 内多个写入任务并发修改，也不做自动冲突合并。
+  - Space 级单写可能偏保守，后续可按真实需求细化到目录或资源粒度。
+  - Worker / Sandbox 故障后，在确认旧写入者已被可靠隔离前，不得将写入权转移给新节点；无法确认隔离时宁可暂时阻止新写入。
+
+### PD-047：Space 文件必须由独立持久化存储承载
+
+- **状态：Confirmed**
+- **决策：** Space 文件内容和文件系统元数据必须由独立持久化存储服务承载，不能依赖 Worker 本地磁盘。多个 Worker 应访问同一份持久化数据；本地缓存仅用于性能优化。
+- **影响：**
+  - 业务数据库保存 Space、成员、权限、配额和 Provider 等业务元数据，不复制维护另一套完整文件树事实。
+  - Worker 故障后，其他 Worker 应能够重新访问 Space 文件。
+  - 文件系统元数据服务和对象/块存储都需要纳入高可用、备份和恢复设计。
+
+### PD-048：JuiceFS + S3 兼容对象存储作为优先验证方案
+
+- **状态：Proposed（待技术验证，未最终选型）**
+- **建议：** 优先验证 JuiceFS + S3 兼容对象存储 + Workspace Service。Worker 运行受 Runtime 管理的 JuiceFS Client / Mount，Sandbox 通过 Bind Mount 访问授权目录。
+- **影响：**
+  - 需要验证 Metadata Engine 的高可用、备份恢复、多客户端一致性、目录操作可见性、缓存和故障隔离。
+  - 同时评估云托管 POSIX 文件服务、CephFS 等备选。
+  - 不将 S3 bucket 直接视为完整 POSIX 工作目录。
+  - 在验证完成前，不把 JuiceFS 写成已确认的基础设施选型。
