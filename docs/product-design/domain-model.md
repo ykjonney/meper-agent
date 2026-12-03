@@ -104,7 +104,7 @@ flowchart TB
 |---|---|---|
 | Organization & Identity | Organization, User, Team, Membership, Principal | 租户、主体、成员和组织结构 |
 | Project | Project, Project Membership, Project Context | 长期目标、项目背景和项目级协作组织 |
-| Collaboration | Space, Message, Thread, Proposal, Decision, Activity | 讨论、提及、协调、提案与决策 |
+| Space & Files | Personal Space, Project Space, Directory, File, Storage Reference | 个人与项目长期文件空间、目录组织、文件访问和持久化 |\n| Conversation & Collaboration | Conversation, Message, Thread, Proposal, Decision, Activity | 对话历史、讨论、提案、决策和活动记录 |
 | Work Management | Work, Assignment, Work Run, Interaction | 工作目标、责任分配、业务执行周期和人工交互 |
 | Planning | Work Plan, Plan Version, Milestone, Task, Dependency, Acceptance Criteria, Verification, Evidence | 目标导向计划、任务推进、重新规划和完成验证 |
 | Agent | Agent Definition, Version, Access, Participation, Binding | Agent 身份、配置、版本、参与和可委派关系 |
@@ -143,24 +143,25 @@ Project 是围绕长期目标组织工作和共同上下文的容器，负责：
 - 关联的 Works。
 - 项目级 Decisions、Artifacts 和 Context。
 
-Project 与 Work、Space 是显式关联，不要求 Work 或 Space 必须归属于一个 Project。
+Project 拥有或关联一个 Project Space，供项目成员和授权 Agent 长期共享文件。Project 与 Work、Conversation 的关系通过显式关联表达；Work 的 Owner Conversation 不因关联 Project 而改变。
 
-### 3.4 Collaboration Space
+### 3.4 Personal Space and Project Space
 
-Space 是人和 Agent 围绕主题交流、分享、协调和决策的场所。它可以是 Temporary 或 Persistent，并可以独立于 Project 存在。
+Space 是用户可见的长期文件工作空间，而不是聊天频道或 Conversation 的别名。
 
-Space 负责讨论上下文，不负责成为 Work 的父对象，也不自动拥有 Space 中所有 Work 或 Artifact 的所有权。
+- **Personal Space** 属于用户个人，默认仅用户及其授权 Agent 可访问。
+- **Project Space** 属于 Project 共享范围，由项目成员和获得授权的 Agent 使用。
+- Space 提供目录与文件管理体验，支持上传、下载、预览、创建、编辑、移动和删除。
+- 多个 Conversation / Work 可以在权限允许时访问同一 Space 文件。
+- Space 生命周期独立于单次 Conversation、Work、Execution、Sandbox 和 Worker。
 
-Space 的主要对象：
+Project 是跨 Conversation 的协作边界；Conversation 是 Work 的唯一归属边界；Execution 是运行边界；Space 是长期文件归属和访问边界。
 
-- Message：一条不可混淆为业务决策的消息。
-- Thread：围绕一条消息展开的回复上下文。
-- Proposal：等待讨论或确认的建议。
-- Decision：由有权主体确认的正式决策。
-- Membership / Agent Participation：当前空间中的参与关系。
-- Activity：可查询的协作活动投影。
+文件写入 Space 表示需要长期保存；仅留在 Sandbox 临时目录中的脚本、缓存和日志按 Runtime 生命周期处理。用户不需要区分 Artifact 才能管理文件。Artifact 可以作为未来交付、发布、版本化和审阅能力的抽象，但不是 MVP 文件系统前提。
 
-一个 Work 可以被多个 Space 讨论；一个 Space 可以讨论多个 Work。Work 与 Space 的关联应可增加或解除，而不移动 Work 的 Owner 或自动改变其访问权限。
+Workspace 是访问和操作 Space 文件的工作能力；Storage 负责持久化；Sandbox 负责隔离执行。具体关系见 [Space / Workspace / Storage Design](./space-workspace-storage-design.md)。
+
+Conversation、Message、Thread、Proposal 和 Decision 属于交互与协作领域，不应被建模为 Space 文件目录的子对象。
 
 ### 3.5 Membership and Participation
 
@@ -338,11 +339,11 @@ Agent Memory 与 Conversation History 不等价。Personal、Project、Space、W
 
 ## 6. Artifact and Decision
 
-### 6.1 Artifact
+### 6.1 Artifact（未来交付抽象，非 MVP 文件系统前提）
 
-Artifact 是有独立身份、归属、版本和访问策略的工作成果，例如文档、代码变更、报告、数据文件、图表或其他交付物。
+Artifact 可以作为未来有独立身份、归属、版本和访问策略的正式工作成果，例如文档、代码变更、报告、数据文件、图表或其他交付物。MVP 的普通文件由 Personal Space / Project Space 目录和文件体系管理，不要求每个文件先创建 Artifact 对象。
 
-Artifact 不只是消息附件或 Sandbox 路径。它需要具备：
+当产品引入 Artifact 能力时，它不只是消息附件或 Sandbox 路径。它可以具备：
 
 - Artifact Identity / Owner。
 - Artifact Type / Metadata。
@@ -353,7 +354,7 @@ Artifact 不只是消息附件或 Sandbox 路径。它需要具备：
 
 ### 6.2 Artifact Link
 
-Artifact 与 Work、Work Run、Project、Space、Message 或 Decision 的关系通过 Artifact Link 表达。
+未来 Artifact 与 Work、Work Run、Project、Message 或 Decision 的成果引用关系可以通过 Artifact Link 表达。普通 Space 文件访问不要求先建立 Artifact Link。
 
 Link 表示“此对象引用或使用了这个 Artifact”，不改变 Artifact Owner，也不自动授予访问权限。Artifact 的分享和访问授权必须显式处理。
 
