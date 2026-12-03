@@ -121,11 +121,11 @@
 - **决策：** Agent Owner / Manager 管理自身 Agent 的委派绑定；Organization Admin 通过组织级 Policy 约束组织内委派行为，但不因管理员身份自动取得个人 Agent Definition 的修改权。
 - **影响：** Agent Configuration、Agent Access 和 Organization Governance 必须分离。组织策略对执行的限制仍可覆盖个人配置允许的范围。
 
-### PD-020：Plan 是 Agent Runtime 的一等能力，Todo 是 Task 的视图
+### PD-020：Agent 需要目标导向规划能力，Todo 是轻量提醒
 
-- **状态：Confirmed**
-- **决策：** 平台将 Plan 作为 Agent Runtime 的一等能力；Plan 描述为实现 Work Run 目标而制定的执行方案，Task 是其中可分配、可追踪和可验证的工作项，Todo 是 Task 面向用户的清单视图，不建立独立 Todo 领域。
-- **影响：** Plan 必须支持持久化、版本化、重新规划，并与 Execution、Delegation、Checkpoint 和 Recovery 集成。一个 Task 不等同于一次模型调用或 Execution。
+- **状态：Confirmed（由 PD-050 校准）**
+- **决策：** Agent 必须具备目标理解、必要任务分解、动态调整和完成验收能力；但不要求将 Plan 设计为独立且强制的多层产品对象。Work 承载持续目标及必要的 Task 状态；Todo 是独立轻量提醒，不等同于 Task。
+- **影响：** 简单任务不创建 Work；复杂或长程任务创建 Work。MVP 不强制 Work Run、Plan Version、Task Revision 和 Attempt 等对象。
 
 ### PD-021：Task 完成采用风险分级验证
 
@@ -135,15 +135,15 @@
 
 ### PD-022：Task Identity、Revision 与 Runtime State 三层分离
 
-- **状态：Confirmed**
-- **决策：** Task 采用稳定身份（Identity）、不可变定义版本（Revision）和可变运行状态（Runtime State）三层模型。
-- **影响：** Plan Version 显式引用 Task Revision；运行进度不写入不可变 Revision；结构变化保留 lineage 和历史依据。
+- **状态：Deferred（非 MVP 必须模型）**
+- **历史方案：** Task 采用稳定身份、不可变定义版本和可变运行状态三层模型。
+- **当前适用性：** MVP 先采用精简 Work / Task 模型，保留必要的状态变更历史即可。只有复杂审计、并行修改或计划版本比较确有需要时，再引入独立 Task Revision 和 lineage。
 
 ### PD-031：一个 Task 默认最多允许一个活动 Attempt
 
-- **状态：Confirmed**
-- **决策：** MVP 默认一个 Task 同时最多只有一个活动业务 Attempt。多 Agent 协作通过同一 Attempt 下的多个 Execution / Delegation 实现，不通过并行顶层 Attempt 实现。
-- **影响：** Attempt 必须与 Execution 分离；单活动约束由 Coordinator 事务与数据库唯一约束共同保证。未来可通过 AttemptGroup 扩展竞争式并行尝试，不在 MVP 实现。
+- **状态：Deferred（MVP 不建立独立 Attempt 对象）**
+- **历史方案：** 一个 Task 同时最多只有一个活动业务 Attempt；多 Agent 协作通过同一 Attempt 下多个 Execution / Delegation 实现。
+- **当前适用性：** MVP 直接管理 Work / Task 状态和 Execution 关联，不强制建立 Attempt 聚合、唯一索引和 Coordinator。业务重试与技术 Execution 恢复仍必须区分，但可先通过执行关联和事件记录表达。
 
 ### PD-032：Task Attempt 状态机与活动状态集合
 
