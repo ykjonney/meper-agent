@@ -234,7 +234,7 @@ Delegation Binding 与 Delegation 必须是两个独立对象：
 
 ```
 Work
- └── Work Run
+ └── Work
       ├── Worker Execution: Coding Agent
       │     ├── Local Plan
       │     └── Delegation
