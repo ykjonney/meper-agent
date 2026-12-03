@@ -1,6 +1,6 @@
-# Plan Domain Persistence & Transaction Design
+# Advanced Plan Persistence & Transaction Design (Deferred Proposal)
 
-> 状态：**Proposed**
+> 状态：**Deferred / Re-evaluation Required**\n>\n> **基线变更（2026-12-03）：** 本文基于旧 Work Run / WorkPlan / PlanVersion / TaskRevision / TaskAttempt 模型设计 MongoDB Collections、事务和 Outbox / Inbox。当前 MVP 已简化 Work / Task 模型，不建设本文所列的整套独立持久化层。本文保留为未来在确有并发、审计或复杂重规划需求时的候选技术方案。当前产品边界以 [Work / Plan Domain](./plan-domain.md) 为准。
 >
 > 适用分支：`feature/execution-model`
 >
