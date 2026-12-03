@@ -347,3 +347,53 @@
 Change Set 在此链路上负责将相互依赖的多个 Artifact 修改作为一个一致性单元处理。
 
 本轮只补充审查文档，没有修改业务代码，也没有验证构建或测试。
+
+
+## 8. 设计收敛：从持久化 Workspace 转向 Artifact 归属与运行时副本
+
+2026-12-03 根据产品实际使用和多节点部署要求，重新审视此前“新增持久化 Workspace + WorkspaceBinding + WorkspaceEntry + WorkspaceRevision”的建议。此前方案容易把运行时目录管理扩大成一套用户不需要理解的业务对象。本轮修订后的方向见 [Artifact 文件与多节点协作设计](./artifact-workspace-design.md)。
+
+### 8.1 修订后的核心判断
+
+- 用户真正需要的是个人文件和 Project 文件，不需要先创建 Workspace。
+- Artifact 是统一文件身份；通过 User / Project scope 表达归属和访问边界。
+- Workspace 继续作为 Sandbox / Execution 的运行时目录，不作为 MVP 持久化文件聚合根。
+- Conversation 根据其 User / Project 上下文解析文件范围，不新增通用 WorkspaceBinding。
+- 不建设 WorkspaceEntry：路径直接作为 Artifact 可变元数据。
+- 不建设 WorkspaceRevision：MVP 先通过 ArtifactVersion 和必要的 Change Set 满足版本与一致性需求。
+- Change Set 只用于多个相互依赖的文件，不强制用于单文件修改。
+
+### 8.2 多节点必要条件
+
+1. Artifact ID 和 Version ID 必须稳定，不能由节点路径推导。
+2. 数据库保存元数据和当前版本指针，作为并发提交的事实来源。
+3. 文件内容写入所有执行节点可访问的持久化 Storage Provider。
+4. Worker 本地磁盘只用于临时工作副本和缓存。
+5. 单文件提交通过数据库 CAS / 条件更新实现；不能依赖本地文件锁。
+6. 候选内容先持久化，再更新元数据指针；失败产生的孤儿内容异步清理。
+7. 节点故障后，可从已提交 ArtifactVersion 重建工作副本；未持久化的临时改动不承诺自动恢复。
+
+### 8.3 现有代码复用方向修订
+
+| 现有模块 | 修订后职责 |
+|---|---|
+| FileRef / FileUsage | 演进为 Artifact 身份和引用关系 |
+| FileService | 统一文件入口，增加版本和条件提交 |
+| FileStorage | 提供不可变内容读写；增加共享对象存储 Provider |
+| WorkspaceManager | 只管理 Session / Task / Execution Sandbox 运行目录 |
+| WorkspaceLayout | 继续负责 Sandbox 路径、安全与读写角色 |
+| file_mutation_lock | 只保护执行副本内物理文件读改写 |
+| ResourceBinding | 绑定 Execution 运行资源；按需记录 Artifact / Base Version 引用 |
+
+### 8.4 对此前审查结论的修正
+
+此前 Phase 1 建议先新增持久化 Workspace 元数据和 WorkspaceBinding。该建议不再作为 MVP 前置步骤。
+
+新的首要步骤是：
+1. 确认 FileRef 到 Artifact 的身份演进与 scope 迁移。
+2. 验证共享 Storage Provider 的多节点读写。
+3. 实现 ArtifactVersion 和单文件 CAS 提交。
+4. 将 Agent 文件工具统一接入隔离副本与候选提交。
+5. 在单文件闭环稳定后再实现多文件 Change Set。
+
+本修订属于设计建议，尚未修改业务代码；实施前仍需完成所有 FileRef / FileService / Workspace 调用点审查及数据迁移方案。
