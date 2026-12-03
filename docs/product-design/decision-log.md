@@ -358,3 +358,26 @@
   - 用户拥有默认 Primary / Personal Agent，并可创建独立专业 Agent。
   - Personal Space / Project Space 承载长期文件工作。
   - 企业能力保障个人 Agent 在组织环境中安全地访问共享资源和协作，不把产品主体验改造成传统项目管理或工作流平台。
+
+
+### PD-050：Work 承载持续目标与必要任务，不强制引入多层 Plan 对象
+
+- **状态：Confirmed（产品边界与 MVP 原则）**
+- **决策：** Work 表达需要持续推进的业务目标及其必要的计划、任务和验收状态。简单即时任务不创建 Work；需要持续推进、阻塞处理、恢复或验收的任务才创建 Work。Work 可以包含精简 Task 列表和简单依赖，但不要求 MVP 将 Work Run、Work Plan、Plan Version、Task Revision、Task Attempt 等全部建成独立领域对象。
+- **影响：**
+  - Work 必须且只能归属一个 Owner Conversation；可显式关联 Project，但不改变 Work 归属。
+  - Work 可以跨多个 Execution；Execution 结束不等于 Work 完成。
+  - Agent 可在用户目标、约束、审批和权限边界内调整未完成任务。
+  - Todo 是独立轻量提醒，不等同于 Work Task，也不随上下文压缩丢失。
+  - 复杂 Plan Version、Revision、Attempt、Coordinator、Outbox / Inbox 机制暂缓，只有真实业务需要时再引入。
+  - Agent 完成声明不自动等于 Work 完成；根据风险要求 Evidence、自动验证或人工确认。
+
+### PD-051：每个用户有 Primary / Personal Agent，并可创建独立专业 Agent
+
+- **状态：Confirmed**
+- **决策：** 每个用户有默认 Primary / Personal Agent，作为主要交互入口；用户可以创建多个独立专业 Agent。专业 Agent 有自己的身份、Conversation 和 Memory，可以由用户直接使用，也可以由 Primary Agent 在授权范围内调用。
+- **影响：**
+  - 专业 Agent 不是 Primary Agent 的子对象，拥有独立 Owner、Access 和生命周期。
+  - Agent 间调用默认需要授权；委派目标来自显式 Delegation Binding，不因 Agent 可见或存在而自动可调用。
+  - Agent 自主决定是否委派以及选择哪个已绑定目标，但不能绕过访问权限、Work Policy 或 Organization Policy。
+  - Primary / Specialist 是产品角色，不需要固化成不兼容的 Agent 类型或不同实现。
