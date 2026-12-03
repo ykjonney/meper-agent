@@ -104,7 +104,8 @@ flowchart TB
 |---|---|---|
 | Organization & Identity | Organization, User, Team, Membership, Principal | 租户、主体、成员和组织结构 |
 | Project | Project, Project Membership, Project Context | 长期目标、项目背景和项目级协作组织 |
-| Space & Files | Personal Space, Project Space, Directory, File, Storage Reference | 个人与项目长期文件空间、目录组织、文件访问和持久化 |\n| Conversation & Collaboration | Conversation, Message, Thread, Proposal, Decision, Activity | 对话历史、讨论、提案、决策和活动记录 |
+| Space & Files | Personal Space, Project Space, Directory, File, Storage Reference | 个人与项目长期文件空间、目录组织、文件访问和持久化 | 
+| Conversation & Collaboration | Conversation, Message, Thread, Proposal, Decision, Activity | 对话历史、讨论、提案、决策和活动记录 |
 | Work Management | Work, Assignment, Work Run, Interaction | 工作目标、责任分配、业务执行周期和人工交互 |
 | Planning | Work Plan, Plan Version, Milestone, Task, Dependency, Acceptance Criteria, Verification, Evidence | 目标导向计划、任务推进、重新规划和完成验证 |
 | Agent | Agent Definition, Version, Access, Participation, Binding | Agent 身份、配置、版本、参与和可委派关系 |
