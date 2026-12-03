@@ -134,8 +134,8 @@
 **当前设计情况：** 已有 Artifact、Evidence、Verification 概念，但用户可见的管理体验不完整。
 
 潜在能力：
-- 集中查看 Agent 生成的文件和成果。
-- 按 Conversation、Work、Project、Agent 组织。
+- 未来集中查看 Agent 交付的成果，并与 Space 文件保持明确关联。
+- 按 Conversation、Work、Project、Agent 提供来源和上下文。
 - 文档、代码、图片、表格等预览。
 - 版本历史与差异。
 - 基于已有 Artifact 继续编辑。
