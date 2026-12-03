@@ -140,7 +140,7 @@ Project 是围绕长期目标组织工作和共同上下文的容器，负责：
 
 - 项目目标、背景、范围和约束。
 - Project Membership。
-- 关联的 Collaboration Spaces。
+- Project Space（长期共享文件空间）。
 - 关联的 Works。
 - 项目级 Decisions、Artifacts 和 Context。
 
