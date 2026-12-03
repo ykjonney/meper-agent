@@ -242,3 +242,108 @@
 6. 最后实现 Work Results / Explorer / Change Viewer / Library 的体验闭环。
 
 不要先做 UI，也不要先全面重写 FileService。应先把 Workspace ID、Binding 和旧数据迁移策略定清楚。
+
+
+## 7. 2026-12-03 补充审查：并发协作设计与当前实现的差距
+
+> 本节基于 `prototype/personal-project-workspace` 分支的定向代码复查，补充并发协作设计审查。它不是完整全仓实现审计，也未运行本地构建或测试。
+
+### 7.1 当前实现中可复用的基础
+
+| 现有实现 | 已具备能力 | 对新设计的价值 |
+|---|---|---|
+| `FileRef` / `FileUsage` | 稳定文件 ID、Owner、元数据、SHA-256、来源和消费者引用 | 可作为 Artifact 身份与引用模型的迁移基础 |
+| `FileService` | 文件创建、读取、Owner 列表、软删除/强制删除、Usage 管理 | 可渐进演进，不应另建平行文件服务 |
+| `FileStorage` / `LocalFileStorage` | 存储后端抽象和本地实现 | 可作为版本内容存储的起点 |
+| `WorkspaceManager` | Session / Task 工作目录创建、路径安全解析、清理 | 可复用执行环境路径管理，但不能继续充当持久化 Workspace 身份 |
+| `WorkspaceLayout` | Cloud / Local 路径策略、读写角色和 Sandbox 路径映射 | 保留环境与安全策略职责 |
+| `file_mutation_lock` | 同一物理路径的进程内与跨进程互斥 | 保护单路径读改写临界区，避免并发工具调用造成文件损坏 |
+| `ResourceBinding` | Execution 与 workspace 等运行资源的显式绑定、fencing 和生命周期 | 可扩展运行资源与持久化 Workspace / Revision 的关联 |
+
+### 7.2 需要特别区分：现有文件锁不是产品级并发版本控制
+
+当前 `file_mutation_lock` 的职责是对同一物理文件路径串行化写操作，避免两个工具在同一文件上读改写时互相覆盖或造成内容损坏。
+
+它不能替代本设计的乐观并发控制：
+
+- 两个 Working Copy 如果位于不同物理目录，文件锁不会识别它们实际修改的是同一个逻辑 Artifact。
+- 文件锁没有记录修改开始时的 Base Version。
+- 文件锁不会在提交时比较 Base Version 与当前正式版本。
+- 文件锁不保留冲突候选，不生成合并建议，也不决定谁有权采纳。
+
+因此两种机制应同时存在、职责不同：
+- 文件锁：保护执行副本内的物理文件读改写安全。
+- 版本检查 / CAS：保护共享 Artifact 正式版本的并发提交正确性。
+
+### 7.3 当前关键缺口已由代码确认
+
+1. **Workspace 身份仍然以 Session / Task 路径为中心。**
+   - Cloud 路径由 `user_id/session_id` 或 `user_id/tasks/task_id` 推导。
+   - Session 创建时创建 Session Workspace。
+   - Session 删除时会清理对应 Workspace 目录和 Sandbox。
+   - 尚未看到稳定 Workspace ID、Global / Project Workspace 元数据及 Conversation Binding 的实现。
+
+2. **FileRef 还不是不可变版本化 Artifact。**
+   - FileRef 保存单份当前文件内容的 storage_key、sha256 和元数据。
+   - FileService 的创建流程为每个 FileRef 写入一个存储 key。
+   - 当前没有 ArtifactVersion 历史、Workspace Entry、WorkspaceRevision 或统一 Change 事实记录。
+   - FileUsage 是消费者引用，不等于目录项或 Work Result。
+
+3. **FileStorage 仍是可变单 key CRUD。**
+   - 当前接口为 save/load/delete/exists/get_size。
+   - LocalFileStorage.save 对目标路径直接写入数据。
+   - 尚未体现不可变内容版本、候选内容暂存、原子发布或基于 Revision 的提交能力。
+
+4. **Execution ResourceBinding 没有版本快照语义。**
+   - 当前包含 resource_type、resource_id、provider、provider_resource_id、fencing_token 和 lifecycle_state。
+   - 未见 base_workspace_revision、committed_workspace_revision 等正式字段。
+   - 不建议现在直接把这些字段全部塞入 ResourceBinding；应在运行时设计阶段选择最小关联方式。
+
+5. **Working Copy / Candidate / Change Set 尚未形成产品和运行时闭环。**
+   - 当前执行目录可作为未来 Working Copy 的物理承载候选，但它不等于具备 Base Version、提交、候选保留和采纳状态的 Working Copy。
+   - 当前没有 Change Set 的依赖范围、整体校验和采纳语义。
+   - 也没有统一的提交 API 或服务协调单文件与多文件变更。
+
+6. **ProjectSpace 和冲突演示仍为前端模拟。**
+   - `ProjectSpace.tsx` 中项目、成员、知识和 Artifact 均来自静态数组。
+   - 发布成果仅更新本地 React 状态，没有调用后端发布服务。
+   - 冲突入口是演示按钮，不是实际文件提交失败事件。
+   - `SharedResourceConflictDemo.tsx` 用预设字符串模拟版本，Diff / Merge 并非真实文件差异算法；合并内容由演示逻辑拼接。
+   - 原型中的“替换当前版本”等按钮没有接入真实权限检查和项目 Work 负责人授权。
+   - 因此该原型可用于讨论交互，不可作为并发机制已实现的证据。
+
+### 7.4 新设计对现有机制的修正
+
+此前 Artifact & Workspace 设计中“自动版本”容易被理解为文件写入即更新正式版本。结合 Project 并发协作原则，需要明确区分：
+
+- Working Copy 内部保存：只更新该修改者的工作内容，不创建 Project 正式版本。
+- Candidate 形成：记录本次准备提交的候选内容和 Base Version。
+- Candidate 提交检查：验证权限、Base Version 和 Change Set 一致性。
+- 正式采纳：只有成功通过检查并完成必要授权后，才创建不可变 Artifact Version，并更新 Workspace 当前映射。
+- 冲突候选：保留但不改变当前正式版本；后续合并候选必须基于最新正式版本重新检查。
+
+建议在后续修订 `artifact-workspace-design.md` 时，将“自动版本”限定为“正式采纳后自动生成版本”，避免与 Working Copy 的自动保存混淆。
+
+### 7.5 实施顺序建议（更新）
+
+不建议直接开始做 ProjectSpace 冲突 UI，也不建议先把现有文件锁改成全局锁。建议顺序：
+
+1. **先明确持久化 Workspace 身份与迁移边界**：Workspace ID、Owner / scope、Conversation Binding、旧 Session Workspace 映射。
+2. **明确 Artifact 与 Workspace Entry 的身份关系**：复用 FileRef 的 ID / 元数据 / Usage，避免双重文件实体；目录路径由 Entry 管理。
+3. **建立不可变 Artifact Version 和安全内容存储**：先支持版本内容独立保存，不必一开始做内容寻址去重。
+4. **建立共享版本提交入口**：Candidate + Base Version + 原子 CAS；提交成功才更新当前版本。
+5. **增加 Working Copy 与冲突候选保留**：执行副本关联逻辑 Artifact 和 Base Version。
+6. **再实现 Change Set**：先支持同一 Workspace / 一致性域内多文件整体检查与采纳；跨存储域暂不承诺原子性。
+7. **最后接入 Project UI**：共享 Artifact 列表、修改活动、候选状态、Diff、冲突处理和有权限者确认。
+
+### 7.6 当前审查结论
+
+现有项目不是从零开始：FileRef、FileUsage、FileStorage、WorkspaceLayout、WorkspaceManager、Execution ResourceBinding 都有复用价值。
+
+但当前实现与目标产品能力之间仍有明显差距。最关键的不是再加一个文件锁或把演示按钮改成真实按钮，而是建立一条统一、可校验的正式内容提交链路：
+
+`Working Copy → Candidate → Permission / Base Version Check → (Conflict Resolution) → Adopted Artifact Version`
+
+Change Set 在此链路上负责将相互依赖的多个 Artifact 修改作为一个一致性单元处理。
+
+本轮只补充审查文档，没有修改业务代码，也没有验证构建或测试。
