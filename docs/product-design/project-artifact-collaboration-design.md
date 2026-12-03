@@ -6,7 +6,7 @@
 >
 > 本文定义 Project 中共享 Artifact 的持续维护、多人/多 Agent 并发修改、版本提交和冲突处理方式。重点描述用户可见行为与产品边界，不规定具体数据库、锁服务、存储协议或 Git 命令。
 >
-> 本文补充 [Artifact & Workspace 设计](./artifact-workspace-design.md)，并将其中“同一文件并发修改”的原则细化为默认独立工作副本和乐观并发检查。本文不代表相关能力已经在当前代码中实现。
+> **状态变更（2026-12-03）：Deferred for MVP。** 本文记录未来可能采用的独立 Working Copy、Base Version、Change Set 与乐观并发控制方案。当前 MVP 采用 Space 级单写多读，不实现本文描述的并行修改与冲突合并流程。当前文件空间基线以 [Space、Workspace、Storage 与 Sandbox 设计](./space-workspace-storage-design.md) 为准。
 
 ## 1. 背景与目标
 
