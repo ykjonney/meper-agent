@@ -22,6 +22,7 @@
 | Work & Workflow Domain | Work、Task、必要交互和 Workflow/DAG | Product Baseline / Evolving |
 | Artifact / Delivery Domain | 未来成果发布、版本、审阅与交付能力（非 MVP 文件系统前提） | Deferred / Planned |
 | [产品差距与待决议题](./product-gap-analysis.md) | 竞品观察、未决产品能力与阶段候选（不是已批准 MVP 范围） | Discussion Backlog |
+| [产品功能缺口与建设状态清单](./product-feature-gap-inventory.md) | 全产品功能盘点、设计成熟度、待补齐能力与后续代码核查方法 | Working Inventory / Discussion Backlog |
 | [后台 Agent Execution](./background-agent-execution.md) | 后台 Agent Execution 与 Background Work 的产品行为 | Product Design |
 | [后台执行与取消](./background-execution-and-cancellation.md) | Execution 中断、后台化、取消与 Work 生命周期 | Product Design |
 | MVP 规格 | 用户流程、功能范围、验收标准与实施切分 | Planned |
