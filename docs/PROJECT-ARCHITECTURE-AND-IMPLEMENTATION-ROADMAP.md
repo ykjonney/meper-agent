@@ -1,12 +1,12 @@
 # Project Architecture & Implementation Roadmap
 
-> 状态：**Architecture Consolidation Draft（全局收口草案，待逐项评审）**
+> 状态：**Architecture Baseline（产品领域已校准；实施路线待结合代码审查）**
 >
-> 适用分支：`feature/execution-model`
+> 当前文档基线分支：`prototype/personal-project-workspace`
 >
 > 本文是项目级导航与实施路线图，不取代各领域详细设计，也不表示本文列出的目标能力已经实现。文中严格区分已确认决策、推荐方案、待决问题、暂缓实现和当前代码现状。
 >
-> **基线变更提示（2026-12-03）：** 本文仍包含此前以 Enterprise Work Coordination、Artifact 交付和 Workspace 抽象为基础的产品路线内容，尚未完成整体重写。产品定位以 [Personal Agent 产品战略](./product-design/product-strategy.md) 为准；Personal / Project Space、Workspace、Storage、Sandbox 的当前目标设计以 [Space / Workspace / Storage 设计](./product-design/space-workspace-storage-design.md) 为准。本文中的 Artifact 并发工作副本、Change Set 等内容不属于当前 MVP 文件方案。涉及产品范围或文件架构时，不应单独引用本文作为最新决策依据。
+> **基线说明（2026-12-03）：** 本文已按 Personal Agent、Personal / Project Space 和简化 Work 模型校准。产品与领域边界分别以 [产品战略](./product-design/product-strategy.md)、[领域模型](./product-design/domain-model.md)、[Work / Task 设计](./product-design/plan-domain.md) 和 [Space / Workspace / Storage 设计](./product-design/space-workspace-storage-design.md) 为准。高级 Plan Runtime 文档仅作为未来候选技术方案。
 >
 
 ## 1. 本文目的与使用方式
@@ -14,7 +14,7 @@
 当前仓库已经积累了产品战略、Agent Domain、Plan Domain、Execution Domain、Context Compression 和 Multi-Agent 等多份设计文档，但这些文档分属不同层次，状态也不一致。若直接进入大规模代码改造，容易出现三类问题：
 
 1. 把某份 Proposed 方案误当成已经确认的全局约束；
-2. 把当前代码中的旧 Task / Session / Workflow 概念直接映射到新的 Work / Work Run / Context Session；
+2. 把当前代码中的旧 Task / Session / Workflow 概念直接映射到新的 Work / Context Session；
 3. 在实现某个局部能力时，提前引入高级机制，或者反过来把 MVP 暂缓误解为产品不做。
 
 本文负责：
@@ -213,7 +213,7 @@ Worker
 3. Skill、Tool 定义变化时，新执行如何使用当前配置；同一次运行如何保持配置一致。
 4. Agent Version、Skill 依赖和平台能力升级之间的兼容边界。
 
-**D. Collaboration 与 Artifact**
+**D. Space 文件与协作交付**
 1. Proposal 转 Decision 的授权与审计流程。
 2. Interaction 的创建、响应、超时、撤销和执行等待关系。
 3. Artifact Owner、分享、访问撤销、版本可见性和跨 Space / Project 引用。
@@ -264,7 +264,7 @@ Providers
 | Work 目标与业务状态 | Work Domain | Chat Message / Execution 状态 |
 | Work / Task 结构和业务状态 | Work Domain | Todo Reminder / Execution Step |
 | Agent 配置与版本 | Agent Domain | 某次 Execution 的临时 Prompt |
-| 技术执行状态与恢复位置 | Execution Domain | Plan Task 或 Celery 状态 |
+| 技术执行状态与恢复位置 | Execution Domain | Work / Task 状态或 Celery 状态 |
 | 外部工具副作用意图与结果 | ToolInvocation Ledger + 外部系统核对 | 普通 ToolMessage |
 | 长期文件与目录 | Space Storage | Worker 本地盘或临时 Sandbox 文件 |
 | 有效权限 | Identity / Access / Policy Runtime | Prompt、Skill 描述或 Agent 自述 |
@@ -346,7 +346,7 @@ InvocationInput
 
 退出条件：
 - 不再存在同一业务状态由旧 Task 与新 Plan 双重写入的模糊路径。
-- Execution / Plan / Conversation / Context Session 的 ID 与关联规则有明确文档。
+- Execution / Work / Conversation / Context Session 的 ID 与关联规则有明确文档。
 - 核心恢复和副作用测试有可重复结果。
 
 ### Phase 1 — Execution Runtime 可靠性收口
@@ -457,7 +457,7 @@ InvocationInput
 退出条件：
 - 用户可以从 Agent 或 Space 发起 Work。
 - 人与 Agent 可以围绕 Work 讨论、分配和处理必要交互。
-- Work 结果可以形成 Artifact 并按权限共享。
+- Work 结果可以保存在授权 Space，并由有权限的成员和 Agent 继续使用。
 - Proposal、Decision、Artifact 和执行证据之间可追溯。
 
 ### Phase 7 — MVP 集成验证与旧路径切换
@@ -465,7 +465,7 @@ InvocationInput
 目标：在端到端工作闭环通过验证后，逐步切换旧系统入口。
 
 工作：
-- 建立端到端场景测试：普通聊天、多 Work 会话、长程任务、人工等待、工具副作用、恢复、多人协作和产物交付。
+- 建立端到端场景测试：普通聊天、多 Work 会话、长程任务、人工等待、工具副作用、恢复、Personal / Project Space 文件访问和基础项目协作。
 - 对旧 Task / Workflow / Session 进行数据映射、双读对账和必要的兼容适配。
 - 按领域逐步切换读写权威，避免长时间双写。
 - 通过 Feature Flag / 分批流量控制切换风险。
@@ -528,7 +528,7 @@ InvocationInput
 ### 11.2 后续应补充的正式文档
 
 1. Conversation / Context Session Resolution：实体关系、Resolver、Resume / Fork / Reset、并发规则。
-2. Work & Work Run Domain：Owner、Assignment、生命周期、Interaction 和完成验收。
+2. Work / Task MVP：Owner、生命周期、任务状态、Execution 关联和完成验收。
 3. Capability / Skill Runtime：能力装配、版本一致性、授权、执行和审计。
 4. Collaboration / Artifact MVP Spec：用户流程、数据契约、访问控制和验收标准。
 5. MVP End-to-End Specification：端到端场景、验收矩阵、迁移和回滚策略。
@@ -549,10 +549,10 @@ InvocationInput
 
 建议按本文路线推进：
 
-1. 先评审并冻结关键契约，尤其是 Conversation / Work / Context Session 和 Plan / Execution 边界；
+1. 先评审并冻结关键契约，尤其是 Conversation / Work / Context Session 和 Work / Execution 边界；
 2. 收口 Execution Runtime 的可靠性；
-3. 建设 Plan Domain 与 Agent Runtime 集成；
-4. 再补齐 Context Session Resolver、Capability Boundary 和产品协作交付闭环；
-5. 最后通过端到端验证逐步切换旧路径。
+3. 建设 Work / Task 最小持久化与 Agent Runtime 集成；
+4. 建设 Personal / Project Space 的共享持久化、Workspace Mount 和 Sandbox 授权访问；\n5. 再补齐 Context Session Resolver、Capability Boundary 和企业治理；
+6. 最后通过端到端验证逐步切换旧路径。
 
 **当前状态：全局架构已形成可评审的收口草案，但尚未达到“所有设计完成、可以无条件开始全面实现”的状态。**
