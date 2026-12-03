@@ -223,28 +223,93 @@ Routine Run 是自动化触发和运行历史，不是 Work 的别名，也不�
 
 不应默认永久保存所有外部消息正文。
 
-## 8. Routine 生命周期与用户体验
+## 8. Routine 产品模型与用户体验
 
-Routine 是用户真正管理的自动化对象。建议至少支持：
+Routine 是用户或组织创建并长期管理的一项自动化职责：配置触发条件，以及触发后由哪个 Bot 执行什么任务。
 
-- Draft：创建和配置中。
-- Active：启用并接受触发。
-- Paused：暂时停止触发，保留配置。
-- Disabled / Archived：停止使用，保留必要历史。
+**Routine 是用户管理的完整对象；Trigger 是 Routine 内部配置的启动条件。** 用户主要操作 Routine，不需要分别管理 Event、Event Subscription 或底层监听进程。
 
-生命周期操作包括创建、编辑、测试运行、启用、暂停、恢复、停用和查看运行历史。
+### 8.1 Routine 配置界面
 
-编辑 Routine 时，需要明确对已创建但尚未执行的 Run 是否生效。建议 Routine Run 记录触发时使用的关键配置快照或版本引用，避免后续编辑悄悄改变历史运行含义。
+建议采用围绕单个 Routine 的设置页面，包含：
 
-用户至少应能查看：
+- 基本信息：名称、描述、启用状态、适用范围/仓库或项目、创建者。
+- 触发器：添加一个或多个 Schedule、GitHub、Slack、Microsoft Teams、Sentry、Linear、Webhook、PagerDuty 等触发器。
+- 执行配置：选择执行 Bot、任务指令及必要的执行策略。
+- 记忆：配置运行时可使用的相关记忆或上下文。
+- 工具或 MCP：配置该 Routine 可使用的工具能力；配置本身不自动授予工具或 Connector 权限。
+- 运行历史：查看每次触发的来源、执行结果和失败原因。
 
-- 为什么触发（时间、事件、条件和来源）。
-- 哪个 Routine 匹配、由哪个 Bot 处理。
-- Bot 做了什么、是否创建 Work、是否委派。
-- 是否等待审批、成功、失败或被跳过。
-- 失败原因、重试状态和必要的恢复入口。
+设置与运行历史可以作为同一 Routine 下的两个主要页面/Tab。Routine 的启用开关控制是否接受新的触发。
 
-通知与主动执行分开授权。允许 Bot 提醒用户，不等于允许 Bot 自动执行所有后续动作。
+### 8.2 Trigger 配置
+
+一个 Routine 可以配置多个 Trigger，默认采用 **OR 关系**：任意一个启用的 Trigger 满足条件，就可以触发该 Routine。
+
+例如“代码审查助手”可以同时配置：
+- GitHub：拉取请求创建。
+- GitHub：拉取请求更新。
+- GitHub：收到 Review。
+- Manual：用户手动运行。
+
+每个 Trigger 自己保存必要的 Provider、资源范围和过滤条件，例如仓库、分支、事件类型。多个 Trigger 不需要拆成多个 Routine。若未来需要“多个条件同时满足”，再显式增加 AND / 条件组合能力，不把它作为 MVP 默认语义。
+
+### 8.3 Routine 所有权与执行者
+
+Routine 属于 User 或 Organization；Bot 只是执行者。Scope（例如 Personal / Project / Organization）表达使用和可见范围，不自动改变 Owner。
+
+例如，用户在 Project 中创建 Routine：
+- Owner 是 User。
+- Scope 是该 Project。
+- Executor 是用户授权使用的 Developer Bot。
+
+Project 关联不会自动转移 Routine 所有权，也不会自动扩大 Bot、Connection 或资源权限。
+
+### 8.4 生命周期与修改语义
+
+Routine 的最小生命周期：
+- Draft：创建和配置中，不接受自动触发。
+- Active：启用，接受触发。
+- Paused：暂停接受新触发。
+- Archived：停止使用，保留必要历史记录。
+
+产品行为：
+- Update：修改当前配置；修改只影响后续触发。
+- Pause：取消尚未开始的 Run；已经开始执行的 Run 继续。
+- Resume：恢复接受新触发，不补跑暂停期间错过的事件。
+- Archive：停止接受新触发，取消尚未开始的 Run；已经开始的 Run 继续。
+- Delete：优先采用归档/软删除语义，避免破坏运行历史和审计关联。
+
+Routine 不需要独立 Revision 领域对象。配置编辑直接更新当前配置即可。若将来确实需要变更审计或回滚，可按实际需求增加普通审计记录或配置历史，不应提前引入完整版本系统。
+
+### 8.5 Run 的执行边界
+
+Run 的执行边界保持简单：
+1. Event 到达并持久化。
+2. 平台根据当前 Routine / Trigger 配置判断是否匹配。
+3. 匹配后创建 Routine Run，进入 Pending。
+4. Run 真正开始时读取当时的 Routine 执行配置，并进行权限检查。
+5. 一旦进入 Running，本次执行使用启动时读取的配置；之后 Routine 修改不影响它。
+
+因此，Routine 修改只影响后续触发；已经开始的执行不受影响。尚未开始的 Pending Run 不应被当作已开始的任务。若在 Pending 期间 Routine 被暂停或归档，则按上述规则取消；若只是普通配置更新，MVP 可在 Run 开始前使用最新配置并重新验证触发条件。
+
+Runtime 必须以原子方式处理 Pause 与 Run Claim 的竞态：Pause 先生效则 Pending Run 不能开始；Run 先成功进入 Running，则继续执行。不能依赖 Worker 本地缓存的 Routine 状态。
+
+### 8.6 Routine Run 状态与 Work
+
+Routine Run 是一次触发运行记录，不等于 Work 或 Execution。
+
+最小状态建议：
+- Pending：已匹配，等待调度。
+- Running：已经开始执行。
+- Succeeded：成功。
+- Failed：失败。
+- Skipped：执行前发现已不满足触发条件或不再适用。
+- Cancelled：在开始前因 Pause / Archive 等操作取消。
+
+需要审批时复用现有 Work / Execution 审批机制。Routine Run 可以展示等待审批等派生信息，但不另建一套 Routine 专属审批状态机。
+
+Bot 可以直接处理简单事件而不创建 Work；只有需要持续推进、恢复或验收的任务才创建 Work。运行历史至少展示触发来源、匹配的 Trigger、执行 Bot、开始/结束时间、结果及失败原因。
 
 ## 9. MVP 范围候选（待确认）
 
@@ -297,7 +362,6 @@ Routine 是用户真正管理的自动化对象。建议至少支持：
 1. MVP 首批 Provider 是否确定为 GitHub、Slack 和通用 Webhook？
 2. Connection 的所有者是 User、Organization，还是支持两者并存？个人授权如何安全地用于 Project Routine？
 3. 一个 Connection 对多个 Project / Routine 的共享授权如何表达和撤销？
-4. Routine Version / 配置快照需要保存到什么粒度？
 5. 同一 Routine 对同一资源的并发策略：拒绝、排队、合并还是替换？
 6. Event Store 与 Queue 是否采用单库 Outbox，还是独立消息系统？
 7. Event 原始载荷保留期限和隐私策略如何确定？
