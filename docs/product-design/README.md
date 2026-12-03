@@ -10,16 +10,16 @@
 |---|---|---|
 | [产品战略基线](./product-strategy.md) | 产品定位、核心用户价值、产品边界、核心闭环、MVP 与演进原则 | Baseline |
 | [架构决策记录](./decision-log.md) | 已确认的产品与领域设计决策、理由和待决问题 | Living document |
-| [领域模型总览](./domain-model.md) | Organization、Project、Space、Work、Agent、Execution 等跨领域关系 | Design baseline（部分旧模型待校准） |
+| [领域模型总览](./domain-model.md) | Organization、Project、Space、Work、Agent、Execution 等跨领域关系 | Product Domain Baseline |
 | [Space / Workspace / Storage 设计](./space-workspace-storage-design.md) | Personal / Project Space、Workspace、Storage、Sandbox、多节点与 MVP 并发策略 | Product / Architecture Baseline |
 | [Collaboration History & Agent Context](./collaboration-history-context-design.md) | 原始协作历史、Channel Summary、Project Memory、Agent 上下文组合与回溯 | Product proposal |
 | [Agent Domain](./agent-domain.md) | Agent 身份、所有权、版本、能力、记忆、参与、委派绑定与治理 | Design baseline |
 | [Plan Domain](./plan-domain.md) | Work Plan、Plan Version、Milestone、Task、Verification、Replanning 与 Agent Local Plan | Proposed |
-| [Plan Runtime Integration](./plan-runtime-integration.md) | Task Revision、Task Attempt、Coordinator、Execution 集成、事件一致性与 Recovery 协议 | Proposed |
+| [Advanced Plan Runtime Proposal](./plan-runtime-integration.md) | Task Revision / Attempt、Coordinator、Outbox 与复杂恢复 | Deferred / Historical Proposal |
 | [Execution ↔ Plan Gap Analysis](./execution-plan-gap-analysis.md) | 现有 Execution 基础设施复用边界、旧 Task 迁移风险与 Plan Runtime 实施顺序 | Review |
-| [Plan Persistence & Transaction Design](./plan-persistence-transaction-design.md) | MongoDB Collection、事务边界、Plan Version 激活、Outbox / Inbox 与并发控制 | Proposed |
+| [Advanced Plan Persistence](./plan-persistence-transaction-design.md) | 多层 Plan 对象的持久化、事务和 Outbox / Inbox | Deferred / Re-evaluate |
 | Conversation & Collaboration Domain | Conversation、Message、Proposal、Decision、Membership | Planned |
-| Work & Workflow Domain | Work、Assignment、Work Run、Interaction、Workflow/DAG | Planned |
+| Work & Workflow Domain | Work、Task、必要交互和 Workflow/DAG | Product Baseline / Evolving |
 | Artifact / Delivery Domain | 未来成果发布、版本、审阅与交付能力（非 MVP 文件系统前提） | Deferred / Planned |
 | MVP 规格 | 用户流程、功能范围、验收标准与实施切分 | Planned |
 
