@@ -43,6 +43,9 @@ Bot 对用户只有一个 Main Chat。复杂、耗时的工作由同一个 Bot R
 - Work 表达持续目标、约束、完成标准、状态和重要结果，不是执行主体或运行环境。
 - Work 归属于创建它的 Context，且只属于一个 Owner Context。
 - Main Context 是任务请求方和结果接收方，不因此成为后台 Work 的 Owner。
+- 每项 Work 还应记录 requester（具体委托人）及其所属 User / Organization / Project 范围。Requester 用于归属、检索和访问控制，不改变 Work 的 Owner Context。
+- Bot 是执行主体；不能因为某个成员能够使用同一个 Organization Bot，就默认该成员可以查看其他成员委托的全部 Work。
+- Personal Bot 的工作记录仅对 Bot Owner 可见；Organization Bot 的工作记录按组织、Project 及具体访问权限控制。组织共享 Main Chat 不等于所有后台工作历史无条件共享。
 - 一个 Work 可以跨多个 Execution 持续推进。
 - 一次 Execution 成功不自动意味着 Work 完成，是否完成由 Work 的完成标准决定。
 
@@ -178,7 +181,22 @@ Work 完成后仍然可以被重新打开并继续。新的 Execution 不会覆�
 - 删除不能只是删除 Work 文档而留下无法解释的孤立 Context 或关联数据。
 - 删除的级联范围、审计保留和文件清理策略属于后续数据生命周期设计，不在本产品交互决策中提前固化。
 
-## 7. 已确认的产品决策
+## 7. 多人使用与工作历史隔离
+
+Bot 身份可以由组织内多人共同使用，但工作历史必须保留具体委托人和访问边界。
+
+- Personal Bot 在 MVP 中仅由 Owner 使用，因此其 Main Chat、Work History 和 Bot Memory 都处于个人范围。
+- Organization Bot 可以由获授权的组织成员共同使用。其 Main Chat 是组织共享交互空间；用户应理解在该空间发送的消息可能对其他有权限的组织成员可见。
+- 每项 Work、Routine Run 和 Background Execution 都应保留具体 requester，以及所属 Organization / Project（如适用）。
+- Organization Bot 的成员不能仅凭“可以使用 Bot”这一事实，自动读取其他成员的私人委托记录或无权访问的 Project 工作。
+- 任务列表、历史检索和详情页必须按访问权限过滤，不能只按 Bot ID 查询后直接返回全部结果。
+- Bot Memory 只沉淀跨任务可复用的工作经验、方法和知识，不自动吸收委托人的私人对话、个人文件内容或敏感任务细节。
+- Project Memory 仍属于 Project；只有有权访问该 Project 的成员和 Bot 才能使用。
+- 如果未来支持 Personal Bot 分享，需要先设计共享 Main Context 的可见性、委托人隔离和历史访问规则，不能直接开放现有个人主聊天。
+
+这套规则的目标是：**共享 Bot 身份和工作能力，不等于共享每个使用者的全部工作记录与私人信息。**
+
+## 8. 已确认的产品决策
 
 - 每个 Bot 只有一个用户可见 Main Chat。
 - Main Chat 是交互入口，不是长任务的执行场所。
@@ -192,7 +210,7 @@ Work 完成后仍然可以被重新打开并继续。新的 Execution 不会覆�
 - 完成的 Work 可以重新打开并继续。
 - 归档、取消和删除具有不同语义。
 
-## 8. 后续需要细化的内容
+## 9. 后续需要细化的内容
 
 以下不应视为已经确定的实现方案：
 
@@ -204,11 +222,13 @@ Work 完成后仍然可以被重新打开并继续。新的 Execution 不会覆�
 - Work 重新打开后的状态转换、完成历史和版本呈现方式。
 - In Progress、Needs You、Recent Activity 和 Work History 的具体 UI 排序、筛选和分页规则。
 
-## 9. 设计检查清单
+## 10. 设计检查清单
 
 后续产品和技术设计应满足：
 
 - 不因后台任务引入第二个 Bot 身份或第二个用户可见 Chat。
+- 不因 Organization Bot 共享使用而默认共享所有 Work History 或委托人的私人数据。
+- 所有 Work History 查询都必须考虑 requester、Organization / Project 范围和访问权限。
 - 不把 Background Context 暴露为会话列表。
 - 不把 Work 当作执行进程或独立执行程序。
 - 不把一次 Execution 的成功等同于 Work 完成。
