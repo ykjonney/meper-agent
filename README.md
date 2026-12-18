@@ -1,4 +1,6 @@
 # Agent Flow
+> 产品方向说明：本 README 主要反映当前代码能力和实现状态，仍包含旧 Agent-centric 产品描述。目标产品方向已转向统一 Bot 身份、单 Main Chat、分离后台执行；产品设计基线见 [`docs/product/bot-foundation-model.md`](docs/product/bot-foundation-model.md) 与 [`docs/product/bot-background-work-management.md`](docs/product/bot-background-work-management.md)。
+
 
 AI Agent 编排与自动化平台。Agent 管理（版本化+快照回滚）、可视化工作流编排（DAG + Human 审核）、**计划模式**（先规划后人审再执行）、**Agent 自繁殖**（agent 创建 agent）、工具输出回溯（压缩可逆）、执行过程账（request 级事件流）、LLM 稳定错误码 + SDK 级重试、IM 渠道接入（钉钉/飞书，熔断分级）、MCP/Skill 工具集成、RBAC 权限控制、Docker 沙盒隔离执行。
 
