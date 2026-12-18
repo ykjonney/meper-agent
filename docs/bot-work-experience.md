@@ -1,4 +1,6 @@
 # Bot 后台工作体验与历史管理
+> 文档状态说明：本文是较早的 Bot 后台工作体验设计记录。当前产品基线以 [`docs/product/bot-background-work-management.md`](product/bot-background-work-management.md) 和 [`docs/product/bot-foundation-model.md`](product/bot-foundation-model.md) 为准；本文保留作为历史补充，不应覆盖新基线中的决策。
+
 
 > 状态：产品设计已确认（持续演进）。
 > 范围：Bot 单聊天入口下，后台 Work 的发现、查看、继续与归档。
