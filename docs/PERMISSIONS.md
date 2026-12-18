@@ -1,4 +1,6 @@
 # 权限驱动 UI 对接契约（PERMISSIONS）
+> 适用范围：本文描述当前代码中的 User RBAC 对接契约，不等同于目标产品的完整 Bot 资源访问模型。目标方向是 Bot 代表用户在相同基础资源访问范围内工作；Bot 执行身份、Project 参与关系和后台任务授权主体仍需按 [`docs/product/bot-foundation-model.md`](product/bot-foundation-model.md) 设计后再映射到实现。危险操作的额外用户授权暂不在该产品基线范围内。
+
 
 > 本文档是前后端权限体系的唯一对接规范。**新增任何模块/页面前先读本文**，
 > 按第五节的清单走即可，无需再阅读权限系统实现。
