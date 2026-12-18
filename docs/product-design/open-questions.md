@@ -72,27 +72,27 @@
 
 ## P2：MVP 范围与后续演进
 
-### OQ-12：MVP 的 Organization / Project 协作范围
+### OQ-13：MVP 的 Organization / Project 协作范围
 - 首期需要支持哪些 Organization 成员角色、邀请、移除和权限操作？
 - Bot 使用授权由哪些角色授予、撤销？是否支持对单个成员或成员组授权？
 - Project 是否必须支持多个 Bot 与多个 Space？
 - Personal Bot 在 MVP 是否完全不支持分享？（当前仅为建议，尚未形成最终决策。）
 
-### OQ-13：Skills / Tools / Connectors
+### OQ-14：Skills / Tools / Connectors
 - MVP 必须内置哪些基础能力？
 - 用户与组织如何配置、授权、撤销和管理连接器？
 - Skill 的版本、来源与依赖安全需要做到什么程度？
 
-### OQ-14：Search 与知识检索
+### OQ-15：Search 与知识检索
 - MVP 搜索只覆盖 Space 文件，还是同时覆盖 Main Chat、Work 和 Project Memory？
 - 跨 Context 检索的权限过滤和引用呈现如何实现？
 
-### OQ-15：Usage、配额与通知
+### OQ-16：Usage、配额与通知
 - MVP 是否需要用户可见的用量页面，还是先保证底层计量？
 - User、Organization、Bot、Work、Routine 和 Execution 的成本如何归因？
 - 后台 Work 的进度、阻塞和完成通知支持哪些渠道？
 
-### OQ-16：Onboarding 与数据生命周期
+### OQ-17：Onboarding 与数据生命周期
 - 首期是否支持公开注册、自助创建 Organization 和邀请成员？
 - 用户、Bot、Organization、Project 的删除、导出与迁移需要覆盖哪些对象？
 - 数据保留和永久删除如何满足企业要求？
