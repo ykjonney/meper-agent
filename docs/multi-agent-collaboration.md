@@ -1,4 +1,6 @@
 # 多 Agent 协作：缺失分析与设计
+> 产品语义说明：本文讨论的是内部 Agent/Subagent 编排与现有 Workflow 协作实现，不定义产品层 Bot-to-Bot 消息语义。产品层 Bot 身份、直接消息和协作边界以 [`docs/product/bot-foundation-model.md`](product/bot-foundation-model.md) 为准。内部 Subagent 仍可作为 Bot Runtime 的执行能力复用。
+
 
 > 状态：设计基线（评审稿）。本文回答三个问题：当前平台离"多 agent 协作"缺什么；
 > 主流方案怎么做；我们按什么路线补齐。所有设计均标注复用的现有机制（file:line）
