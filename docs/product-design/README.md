@@ -1,66 +1,37 @@
-# Product Design
+# 产品设计基线
 
-> 本目录记录 Agent Flow 下一阶段的产品战略、领域模型与产品架构设计。
->
-> 当前状态：**设计进行中**。本文档集描述目标产品方向，不代表所有能力已经在当前代码中实现。
+> 本目录描述目标产品设计，不代表当前代码已经实现。当前方向：**Single Chat Interface, Separated Execution, Unified Bot Identity**。
 
-## 文档导航
+## 当前有效文档
 
-| 文档 | 内容 | 状态 |
-|---|---|---|
-| [产品战略基线](./product-strategy.md) | 产品定位、核心用户价值、产品边界、核心闭环、MVP 与演进原则 | Baseline |
-| [架构决策记录](./decision-log.md) | 已确认的产品与领域设计决策、理由和待决问题 | Living document |
-| [领域模型总览](./domain-model.md) | Organization、Project、Space、Work、Agent、Execution 等跨领域关系 | Product Domain Baseline |
-| [Space / Workspace / Storage 设计](./space-workspace-storage-design.md) | Personal / Project Space、Workspace、Storage、Sandbox、多节点与 MVP 并发策略 | Product / Architecture Baseline |
-| [Collaboration History & Agent Context](./collaboration-history-context-design.md) | 原始协作历史、Channel Summary、Project Memory、Agent 上下文组合与回溯 | Product proposal |
-| [Agent Domain](./agent-domain.md) | Agent 身份、所有权、版本、能力、记忆、参与、委派绑定与治理 | Design baseline |
-| [Work / Task Domain](./plan-domain.md) | Work、必要 Task、Todo、验收与 Execution 的业务边界 | Product Domain Baseline |
-| [Advanced Plan Runtime Proposal](./plan-runtime-integration.md) | 旧版 Task Revision / Attempt、Coordinator、Outbox 与复杂恢复 | Deferred / Historical Proposal |
-| [Execution ↔ Plan Gap Analysis](./execution-plan-gap-analysis.md) | 旧版 Plan Runtime 方案下的代码复用与迁移风险 | Historical Review / Re-evaluate |
-| [Advanced Plan Persistence](./plan-persistence-transaction-design.md) | 多层 Plan 对象的持久化、事务和 Outbox / Inbox | Deferred / Re-evaluate |
-| Conversation & Collaboration Domain | Conversation、Message、Proposal、Decision、Membership | Planned |
-| Work & Workflow Domain | Work、Task、必要交互和 Workflow/DAG | Product Baseline / Evolving |
-| Artifact / Delivery Domain | 未来成果发布、版本、审阅与交付能力（非 MVP 文件系统前提） | Deferred / Planned |
-| [产品差距与待决议题](./product-gap-analysis.md) | 竞品观察、未决产品能力与阶段候选（不是已批准 MVP 范围） | Discussion Backlog |
-| [产品功能缺口与建设状态清单](./product-feature-gap-inventory.md) | 全产品功能盘点、设计成熟度、待补齐能力与后续代码核查方法 | Working Inventory / Discussion Backlog |
-| [Automation / Routine 与统一 Event System](./automation-event-system-design.md) | Routine 配置体验、Trigger、Connection、统一事件接入/路由、Routine Run 与 Bot 主动服务 | Product / Architecture Proposal |
-| [后台 Agent Execution](./background-agent-execution.md) | 后台 Agent Execution 与 Background Work 的产品行为 | Product Design |
-| [后台执行与取消](./background-execution-and-cancellation.md) | Execution 中断、后台化、取消与 Work 生命周期 | Product Design |
-| MVP 规格 | 用户流程、功能范围、验收标准与实施切分 | Planned |
+| 文档 | 负责定义 |
+|---|---|
+| [产品战略](./product-strategy.md) | 产品定位、核心体验、MVP 原则 |
+| [决策记录](./decision-log.md) | 已确认的产品与领域决策 |
+| [领域模型](./domain-model.md) | Bot、Context、Message、Work、Execution、Routine、Space 的关系 |
+| [Work 与 Task](./plan-domain.md) | Work 的语义、归属、生命周期及必要的 Task |
+| [后台执行](./background-agent-execution.md) | Main Context、Background Context 与后台执行 |
+| [协作历史与 Memory](./collaboration-history-context-design.md) | 消息历史、上下文构建、Bot Memory、Project Memory |
+| [Routine 与 Event](./automation-event-system-design.md) | 外部事件、Trigger、Routine、Run |
+| [Space / Workspace / Storage](./space-workspace-storage-design.md) | 持久化空间、访问接口、Sandbox 与并发 |
+| [未解决问题](./open-questions.md) | 所有尚未决策的问题，单独维护 |
 
-## 当前基线说明
+## 状态约定
 
-2026-12-03 起，Work / Task 的产品边界以 [Work / Task Domain](./plan-domain.md) 为准；后台 Agent Execution 与 Sandbox 后台 Shell Process 是不同概念。Sandbox 后台进程的技术草案位于 [docs/sandbox-background-processes.md](../sandbox-background-processes.md)。
+- **Confirmed**：用户已明确确认，可作为设计约束。
+- **Proposed**：当前建议，尚未确认。
+- **Open**：尚无结论，统一收录在待决清单。
+- **Deferred**：明确暂缓，不阻塞当前阶段。
+- **Superseded**：已被新决策替代，不再作为当前方案。
 
-2026-12-03 起，Automation / Routine 采用 Routine-first 的产品模型：用户管理完整的 Routine，在其中配置一个或多个 Trigger；统一 Event System 负责事件接入与路由。Routine 属于 User / Organization，Bot 是执行者；修改只影响后续触发，已经开始的 Run 继续执行。MVP 范围和技术选型仍待评审。\n\n2026-12-03 起，Personal Space / Project Space 作为用户可见的长期文件空间；Space、Workspace、Storage 与 Sandbox 的职责以 [Space / Workspace / Storage 设计](./space-workspace-storage-design.md) 为准。此前以 Artifact、Working Copy、Change Set 为 MVP 文件主模型的文档已调整为历史方案或未来增强能力。
+## 维护规则
 
-## 设计状态约定
+1. 同一概念只在一个文档中定义；其他文档引用，不复制另一套定义。
+2. 新决策先更新决策记录，再同步受影响的领域文档。
+3. 不保留与当前基线冲突的旧方案作为并列选项；历史只保留必要的简短说明。
+4. 产品设计与代码现状分开描述。没有基于目标分支代码和测试的证据，不标注为已实现。
+5. MVP、Deferred 和长期方向必须区分；进入缺口清单不代表自动纳入 MVP。
 
-- **Confirmed**：已由产品决策明确确认。
-- **Proposed**：当前推荐方案，仍需进一步评审。
-- **Open**：尚未决策，不能作为实现约束。
-- **Deferred**：明确暂缓到后续阶段，不代表产品不做。
-- **Out of Scope**：明确不属于产品目标。
+## 阅读顺序
 
-## 设计与实现的关系
-
-1. 本目录描述目标产品和目标领域模型；现有代码与历史文档描述当前实现或此前阶段的设计。
-2. 目标设计与现有实现不一致时，必须明确记录迁移关系，不得把目标设计误写成现状。
-3. 领域模型优先表达稳定业务概念；技术实现细节放入对应架构文档。
-4. 每批设计完成后更新本文档导航和决策记录，并以独立、可审查的提交进入约定开发分支。
-5. 任何重要决策变更都应更新原决策状态和理由，不通过悄悄覆盖旧结论来改变设计。
-
-## 推荐阅读顺序
-
-1. [产品战略基线](./product-strategy.md)
-2. [架构决策记录](./decision-log.md)
-3. [Collaboration History & Agent Context](./collaboration-history-context-design.md)
-4. [Agent Domain](./agent-domain.md)
-5. [Space / Workspace / Storage 设计](./space-workspace-storage-design.md)
-6. [领域模型总览](./domain-model.md)
-7. [Plan Domain](./plan-domain.md)
-8. [Plan Runtime Integration & Recovery Protocol](./plan-runtime-integration.md)
-9. [Execution Domain ↔ Plan Runtime Gap Analysis](./execution-plan-gap-analysis.md)
-10. [Plan Persistence & Transaction Design](./plan-persistence-transaction-design.md)
-11. 各领域详细设计
-12. MVP 规格与实施路线图
+产品战略 → 决策记录 → 领域模型 → Work 与 Task / 后台执行 → 协作历史与 Memory → Routine 与 Event → Space / Workspace / Storage → 未解决问题。
