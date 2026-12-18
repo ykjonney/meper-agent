@@ -38,18 +38,18 @@ Bot 可参与多个 Project。Project 通过成员关系或授权使用 Bot，�
 - **Routine Context**：每次 Routine Run 独立创建的执行上下文。
 - **Group Context**：群聊共同讨论的上下文，与 Bot Main Context 分离。
 
-Bot-to-Bot 直接消息进入接收方 Main Context，不创建专属 Invocation Context。Inbox / Queue 是消息待处理机制，不是第二套 Chat，也不是 Work 列表。
+Bot-to-Bot 直接消息进入接收方 Main Context，不创建专属 Invocation Context。Inbox / Queue 是消息待处理机制，不是第二套 Chat，也不是 Work 列表。Organization Bot 只有一个共享 Main Chat；获得使用权限的成员进入同一 Main Context，消息默认对有权访问者可见，并保留发送者身份。
 
-## 4. Message
+## 5. Message
 
 消息至少保留 context_id、sender_type / sender_id、message_id、reply_to_message_id（如有）、消息内容与必要元数据、授权/来源范围及接收处理状态。
 
 消息送达不代表请求已完成。Bot 忙时消息可排队，空闲时再领取处理。消息是否创建 Work 由接收 Bot 根据内容决定。
 
-## 5. Work 与 Execution
+## 6. Work 与 Execution
 
 - Work 由创建它的 Context 拥有，且只有一个 Owner Context。
-- Work 记录 requester 及 User / Organization / Project 范围，便于权限判断和历史可见性控制。
+- Work 记录 requester 及 User / Organization / Project 范围，便于权限判断和历史可见性控制。Organization Bot 的 Work 默认在所属 Organization / Project 范围内可见；敏感 Work 可以单独限制可见范围。
 - Execution 关联一个 Work（若该次运行服务于 Work），记录运行状态、检查点和执行历史。
 - 一个 Work 可以跨多个 Execution 推进。
 - Main Context 可以请求后台 Context 创建 Work，但不会因此成为 Work Owner。
@@ -57,7 +57,7 @@ Bot-to-Bot 直接消息进入接收方 Main Context，不创建专属 Invocation
 
 Work 的完整规则见 [Work 与 Task](./plan-domain.md)。
 
-## 6. 权限边界
+## 7. 权限边界
 
 Bot 在所属 User / Organization 已有或已获授的资源范围内工作。资源访问检查应以实际主体、资源 ACL 和组织策略为准，不另建一套与用户权限平行的 Bot 权限模型。
 
@@ -69,7 +69,7 @@ Bot 在所属 User / Organization 已有或已获授的资源范围内工作。�
 
 危险操作的额外确认、审批和授权流程尚未形成 MVP 规范，见待决问题。
 
-## 7. Memory 与 Space
+## 8. Memory 与 Space
 
 - Bot Memory：Bot 可复用的长期工作经验。
 - Project Memory：Project 范围内共享知识。
@@ -78,7 +78,7 @@ Bot 在所属 User / Organization 已有或已获授的资源范围内工作。�
 
 Space 是文件持久化边界；Context 是信息和执行边界。多个 Context 可在授权范围内访问同一 Space，不因 Context 分离自动复制文件。
 
-## 8. 核心关系
+## 9. 核心关系
 
 ```text
 User / Organization
@@ -99,6 +99,6 @@ Context ── owns ── Work ── progressed by ── Execution(s)
                                                 Space
 ```
 
-## 9. 不纳入当前核心模型的对象
+## 10. 不纳入当前核心模型的对象
 
 不把以下对象作为 MVP 必须的独立领域实体：Primary / Specialist Agent、Agent Conversation、Invocation Context、Delegation Binding、Task Revision、Task Attempt、Plan Coordinator、Artifact 工作台。内部实现可以有运行实例或技术记录，但不能因此扩展为用户必须理解的产品概念。
