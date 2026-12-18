@@ -106,3 +106,18 @@ Bot 可提出 Project Memory 更新，Runtime 负责管理写入；低风险内�
 - Task Revision / Attempt / Coordinator / Outbox 等复杂 Plan Runtime：暂缓，不属于 MVP 基线。
 
 旧决策编号不再作为当前规范引用；如需追溯历史，以 Git 历史为准。
+
+
+### D-19：Bot 生命周期与基础配置模型
+**状态：Confirmed**
+
+Bot 是长期存在的工作主体，拥有独立身份、行为定义、执行能力和长期记忆。Bot 生命周期采用 Active、Disabled、Archived 三种业务状态；删除是独立操作，不作为日常生命周期状态。
+
+- 创建方式：MVP 支持空白创建和模板创建；复制现有 Bot 可后续支持。
+- 配置分组：Identity（名称、头像、描述）、Behavior（基础指令、响应风格和行为约束）、Capabilities（模型、Tools、Skills）、Memory（Bot Memory 及相关设置）。
+- Workspace、Sandbox、Routine 不作为 Bot 基础配置属性，通过各自的归属和关联关系与 Bot 配合。
+- 配置变更默认只影响之后启动的执行；已启动的执行继续使用启动时加载的配置。动态授权和连接状态仍须按执行时策略重新检查。
+- Personal Bot 与 Organization Bot 的归属在创建时确定，不直接转换 Owner Scope；需要另一归属时通过创建新 Bot 并复用配置实现。
+- 停用后不接受新的用户请求和自动触发；已运行任务默认继续，待处理消息保留，恢复后再处理。
+- 归档用于退出日常使用并保留历史；允许恢复。
+- 删除 Bot 时不得连带删除其使用的共享 Space、Workspace 或 User / Organization 级外部连接。Bot 自有 Memory 随 Bot 删除；关联 Routine 停用或解除关联；运行中任务需按删除流程处理，历史与审计按数据保留策略处理。
