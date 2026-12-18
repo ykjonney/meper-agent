@@ -27,9 +27,9 @@ Bot 只有两种 Owner Scope：
 - Personal Bot：owner_type=USER，owner_id=user_id。
 - Organization Bot：owner_type=ORGANIZATION，owner_id=organization_id。
 
-Bot 可参与多个 Project。Project 通过成员关系或授权使用 Bot，不拥有 Bot。Bot 的能力不因 Owner Scope 改变；数据可见性、授权和治理规则由 Owner Scope 与实际访问授权决定。
+Bot 可参与多个 Project。Project 通过成员关系或授权使用 Bot，不拥有 Bot。Bot 的能力不因 Owner Scope 改变；数据可见性、授权和治理规则由 Owner Scope 与实际访问授权决定。Bot 的生命周期状态为 Active、Disabled、Archived；删除是独立操作。
 
-## 3. Context 类型
+## 3. Bot 身份与配置\n\nBot 的基础配置分为四组：\n\n- **Identity**：名称、头像、描述。\n- **Behavior**：基础指令、响应风格和行为约束。\n- **Capabilities**：模型、Tools、Skills。\n- **Memory**：Bot Memory 及相关设置。\n\nWorkspace、Sandbox 和 Routine 不属于 Bot 基础配置属性，通过各自的归属和关联关系与 Bot 配合。权限也不作为 Bot 独立配置清单；资源访问由 Owner Scope、实际授权和当前 Context 的资源范围共同决定。\n\nMVP 支持空白创建和模板创建；复制现有 Bot 可后续支持。Personal Bot 与 Organization Bot 创建后不直接转换归属。配置变更默认只影响之后启动的 Execution；已启动的 Execution 保持启动时加载的配置，但动态授权状态仍须重新检查。\n\n停用 Bot 不接受新请求和自动触发，已运行任务默认继续，待处理消息保留；归档保留历史且允许恢复。删除 Bot 不应连带删除共享 Space 或 User / Organization 级连接。\n\n## 4. Context 类型
 
 当前需要区分：
 
