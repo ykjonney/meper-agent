@@ -31,11 +31,17 @@
 - 不同 Scope 的记忆不能因 Bot 参与 Project 而混写。
 - 权限撤销、来源删除、信息过期和冲突合并的具体规则仍待定义。
 
-## 5. Organization Bot 共享协作边界\n\nOrganization Bot 只有一个共享 Main Chat。获得 Bot 使用权限的成员进入同一个 Main Context；消息默认对有权访问该 Main Chat 的成员可见，并保留发送者身份。Bot 使用授权复用 Organization 成员角色体系，并在 Bot 层增加使用授权；使用权限不自动包含 Bot 配置管理权限。\n\nWork 默认在所属 Organization / Project 范围内可见；敏感 Work 可以单独限制可见范围。Project 通过关联或授权使用 Organization Bot，不拥有 Bot。Bot 在不同 Project 中使用对应 Project Context 和 Project 资源范围，基础 Bot 配置不自动复制或覆盖。\n\n## 6. 历史查询与活动回溯
+## 5. Organization Bot 共享协作边界
+
+Organization Bot 只有一个共享 Main Chat。获得 Bot 使用权限的成员进入同一个 Main Context；消息默认对有权访问该 Main Chat 的成员可见，并保留发送者身份。Bot 使用授权复用 Organization 成员角色体系，并在 Bot 层增加使用授权；使用权限不自动包含 Bot 配置管理权限。
+
+Work 默认在所属 Organization / Project 范围内可见；敏感 Work 可以单独限制可见范围。Project 通过关联或授权使用 Organization Bot，不拥有 Bot。Bot 在不同 Project 中使用对应 Project Context 和 Project 资源范围，基础 Bot 配置不自动复制或覆盖。
+
+## 6. 历史查询与活动回溯
 
 用户应能查询 Bot 最近做过什么、当前 Work 进度和历史结果。查询应聚合可访问的 Message、Work、Execution、Routine Run 等记录，而不是依赖 Main Chat 是否展示了每个后台步骤。
 
-Project 关联不意味着 Project 成员自动获得个人 Main Chat、私人 Work 或私人 Memory 的访问权。Organization Bot 的共享 Main Chat 与个人任务记录可见性规则仍待明确。
+Project 关联不意味着 Project 成员自动获得个人 Main Chat、私人 Work 或私人 Memory 的访问权。Organization Bot 的共享 Main Chat 可见性已明确：有使用权限的成员共享同一 Main Context；Work 则按 Organization / Project 范围及敏感工作限制规则控制可见性。
 
 ## 7. 需要保持的边界
 
