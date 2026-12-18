@@ -121,3 +121,13 @@ Bot 是长期存在的工作主体，拥有独立身份、行为定义、执行�
 - 停用后不接受新的用户请求和自动触发；已运行任务默认继续，待处理消息保留，恢复后再处理。
 - 归档用于退出日常使用并保留历史；允许恢复。
 - 删除 Bot 时不得连带删除其使用的共享 Space、Workspace 或 User / Organization 级外部连接。Bot 自有 Memory 随 Bot 删除；关联 Routine 停用或解除关联；运行中任务需按删除流程处理，历史与审计按数据保留策略处理。
+
+
+### D-20：Organization Bot 的共享使用与 Project 关联
+**状态：Confirmed**
+
+- Organization Bot 只有一个共享 Main Chat。获得 Bot 使用权限的成员进入同一个 Main Context；消息默认对有权访问该 Main Chat 的成员可见，并保留发送者身份。
+- Bot 使用授权复用 Organization 成员角色体系，并在 Bot 层增加使用授权；使用 Bot 不自动意味着可以修改 Bot 配置或管理其生命周期。
+- Work 默认在所属 Organization / Project 范围内可见；敏感 Work 可以单独限制可见范围。Work 的可见性与参与权限不是 Main Chat 可见性的简单复制。
+- Organization Bot 归 Organization 所有。Project 通过关联/授权使用 Bot，不拥有 Bot；Bot 可参与多个 Project。
+- Project 使用 Bot 时使用对应 Project Context 和 Project 资源范围；Bot 基础配置不因 Project 自动复制或覆盖。
