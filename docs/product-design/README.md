@@ -11,6 +11,8 @@
 | [领域模型](./domain-model.md) | Bot、Context、Message、Work、Execution、Routine、Space 的关系 |
 | [Work 与 Task](./plan-domain.md) | Work 的语义、归属、生命周期及必要的 Task |
 | [后台执行](./background-agent-execution.md) | Main Context、Background Context 与后台执行 |
+| [异常恢复与用户介入](./agent-error-recovery-and-user-intervention.md) | Bot 执行异常、自主恢复与用户介入原则 |
+| [Tool / MCP 异常处理](./tool-execution-error-handling.md) | 工具正常返回、执行异常与结果未知的语义 |
 | [协作历史与 Memory](./collaboration-history-context-design.md) | 消息历史、上下文构建、Bot Memory、Project Memory |
 | [Routine 与 Event](./automation-event-system-design.md) | 外部事件、Trigger、Routine、Run |
 | [Space / Workspace / Storage](./space-workspace-storage-design.md) | 持久化空间、访问接口、Sandbox 与并发 |
@@ -34,4 +36,4 @@
 
 ## 阅读顺序
 
-产品战略 → 决策记录 → 领域模型 → Work 与 Task / 后台执行 → 协作历史与 Memory → Routine 与 Event → Space / Workspace / Storage → 未解决问题。
+产品战略 → 决策记录 → 领域模型 → Work 与 Task / 后台执行 → 异常恢复 → 协作历史与 Memory → Routine 与 Event → Space / Workspace / Storage → 未解决问题。
