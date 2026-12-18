@@ -1,4 +1,6 @@
 # Workspace 设计（重设计版）
+> 适用范围：本文描述当前 Workspace 实现及其 Session 级目录布局，不代表目标产品的 Space 资源模型。目标方向是 Personal Space / Project Space 作为持久化资源，由多个有权 Context 按需访问；详见 [`docs/product/bot-foundation-model.md`](product/bot-foundation-model.md)。跨节点持久化与写入协调尚未在本文实现方案中解决。
+
 
 > 本文是 workspace 层的唯一设计文档：域模型、双后端、环境感知、缺陷修复与
 > 待定决策。代码位于 `backend/packages/harness/src/agent_flow_harness/workspace/`
