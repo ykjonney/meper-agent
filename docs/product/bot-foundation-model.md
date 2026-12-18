@@ -59,6 +59,32 @@ Bot 至少需要具备：
 
 Bot 的执行记录应保留执行 Bot、发起来源和关联工作，便于追溯。记录 Bot 身份不意味着每次普通操作都需要用户确认。
 
+## 3.1 Bot 归属与使用范围
+
+Bot 支持两种 Owner Scope，能力完全相同：
+
+| 类型 | Owner | 使用范围 | 管理方式 |
+|---|---|---|---|
+| Personal Bot | User | 仅 Owner 本人使用 | 由个人创建和管理 |
+| Organization Bot | Organization | 组织内获授权成员共同使用 | 由组织管理和分配 |
+
+基本规则：
+
+- Bot 的归属统一表达为 `owner_type: USER | ORGANIZATION` 与 `owner_id`，不为两种 Bot 建立两套实现。
+- Personal Bot 在 MVP 中不支持分享给其他用户使用。这样可以保持“每个 Bot 一个 Main Context”的简单模型，也避免个人聊天和工作历史意外暴露。
+- Organization Bot 是组织共享的工作主体。获授权的组织成员可以通过同一个 Bot Main Chat 委托工作；该 Main Chat 是组织范围的共享交互空间，不是每个成员各自的私有聊天。
+- 使用 Organization Bot 时，必须记录每项工作的 requester（具体委托成员）和所属 Organization。组织成员是否能查看某项工作，仍受组织及项目访问范围约束；不能仅因其能使用 Bot，就自动获得其他成员所有工作记录的访问权。
+- 如果未来要让 Personal Bot 被分享给其他用户，必须先重新设计 Main Context 的可见性和工作历史隔离，不能直接把当前 Personal Bot 主聊天开放给被分享者。
+- Organization Bot 不依赖某个员工的个人账号长期存在；成员离开组织后，其后续访问由组织成员关系和资源权限决定。
+
+### Project 与 Bot 的关系
+
+- Project 可以关联和使用 Bot，但不拥有 Bot。
+- Personal Bot 和 Organization Bot 都可以参与多个 Project。
+- Project-Bot 关系表示 Bot 被允许参与该 Project，不改变 Bot 的 Owner Scope。
+- MVP 将 Project-Bot 关系保持为简单关联和参与授权，不引入 Bot Team、Bot Group 或复杂角色体系。
+- Bot 在 Project 中执行工作时，必须遵循该 Project 的资源范围；离开 Project 或参与关系撤销后，后续访问重新检查权限。
+
 ## 4. Context、Work 与 Execution
 
 Context 是信息与执行隔离边界，不是工作主体，也不是资源所有权容器。
@@ -208,6 +234,7 @@ Context
 | Memory | 现有文档尚未形成 Bot Memory / Project Memory 的完整统一设计 | 缺少 Memory 数据模型、检索、更新和冲突处理规则 | 长期知识能力需要独立设计 |
 | Context | 现有执行模型主要围绕 Session、Task、Execution 和 LangGraph thread | 需要映射 Main Context、Background Context、Routine/Group Context 的产品语义 | 需要领域模型映射，不能简单把 Session 改名为 Context |
 | Bot 身份 | 现有文档和代码仍大量使用 Agent、Subagent、Session 等旧模型 | 产品层需要统一 Bot 身份，内部执行能力可以继续复用 Agent/Subagent 实现 | 需要渐进式兼容和迁移 |
+| Bot 归属与共享 | 现有文档尚未统一表达 Personal Bot / Organization Bot 和 Project 参与关系 | 目标模型已明确两种 Owner Scope；Personal Bot 暂不分享，Organization Bot 支持组织内授权成员共同使用 | 需要补充 requester 归属和组织范围的工作历史访问检查 |
 
 ## 11. 实施建议
 
@@ -217,7 +244,7 @@ Context
 
 - 确定 Bot、Context、Work、Execution、Space、Memory 的边界。
 - 明确 Main Context 与 Background Context 的消息和结果关联。
-- 明确 Bot 所属 User/Organization、Project 参与关系和执行身份。
+- 将已确定的 Bot Owner Scope、Project 参与关系和执行身份映射到数据模型。
 - 将旧 Agent/Session/Task 模型映射到目标领域模型。
 
 ### P1：持久化 Space
@@ -260,13 +287,13 @@ Context
 
 在大规模实现前，仍需明确以下关键问题：
 
-1. Bot 的归属模型：Bot 是 User 私有、Organization 所有，还是两种都支持？同一个 Bot 是否允许被多个 User/Project 使用？
-2. Bot 代表 User 工作时，后台任务和 Routine 的“当前用户/授权主体”如何确定，Bot 的工作历史如何跨不同委托人隔离？
-3. Project 中的 Bot 参与关系如何建立和撤销；用户离开 Project 或权限变化后，Bot 后续访问如何处理？
+1. Organization Bot 的 Main Context 作为组织共享交互空间时，成员可见范围、工作历史检索和私有委托记录如何落实到权限检查？
+2. 每项 Work、Routine Run 和后台 Execution 如何记录 requester、Bot 执行身份及所属 Organization / Project，并在查询时执行访问控制？
+3. Project 中的 Bot 参与关系如何建立和撤销；成员离开 Project 或权限变化后，Bot 后续访问如何处理？
 4. Main Context 与 Background Context 的消息关联、并发和恢复协议如何落到现有 Session/Execution 模型？
 5. Space 的跨节点存储与写入协调方案如何选择和验证？
 6. Bot Memory 与 Project Memory 的数据结构、检索范围、更新冲突和删除规则如何定义？
 
-其中 1–3 是 Bot 主体和权限边界的关键前置问题；4–5 是执行与存储的关键工程前置问题；6 可以在基础领域模型确定后单独推进。
+其中 1–3 是多人使用场景下的访问边界和执行身份前置问题；4–5 是执行与存储的关键工程前置问题；6 可以在基础领域模型确定后单独推进。
 
 在这些问题没有完成前，不应宣称整个产品架构已经达到全面开发就绪；但也不必等待所有未来能力都设计完毕才开始 P0 领域盘点和技术验证。
