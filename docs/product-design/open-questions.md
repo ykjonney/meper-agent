@@ -4,15 +4,11 @@
 
 ## P0：影响核心产品行为
 
-### OQ-01：Organization Bot 的 Main Chat 可见性
-- 获授权成员是否都能查看 Main Chat 中的全部消息？
-- 是否存在私人委托或仅 requester 可见的消息/Work？
-- Bot 在共享 Main Chat 中回复的进度与结果，是否默认对所有成员可见？
 
-### OQ-02：Organization Bot 的 Work 可见性与参与权限
-- Work 默认对创建者、请求者、Bot Owner、Project 成员中的哪些主体可见？
-- 多人共同参与 Work 时，谁能修改目标、追加指令、取消、恢复或归档？
-- 成员离开 Organization / Project 后，是否保留其历史访问权？
+### OQ-01：Organization Bot 的 Work 参与权限与敏感工作隔离
+- 哪些成员可以修改目标、追加指令、取消、恢复或归档共享 Work？
+- 敏感 Work 如何指定可见成员，谁有权设置或调整其可见范围？
+- 成员离开 Organization / Project 后，历史 Work 的访问权如何处理？
 
 ### OQ-03：Main Context 与 Background Context 生命周期
 - Background Context 在 Work 完成后保留多久，何时归档或清理？
@@ -76,26 +72,27 @@
 
 ## P2：MVP 范围与后续演进
 
-### OQ-13：MVP 的 Organization / Project 协作范围
-- 首期需要支持哪些成员角色、邀请、移除和权限操作？
+### OQ-12：MVP 的 Organization / Project 协作范围
+- 首期需要支持哪些 Organization 成员角色、邀请、移除和权限操作？
+- Bot 使用授权由哪些角色授予、撤销？是否支持对单个成员或成员组授权？
 - Project 是否必须支持多个 Bot 与多个 Space？
 - Personal Bot 在 MVP 是否完全不支持分享？（当前仅为建议，尚未形成最终决策。）
 
-### OQ-14：Skills / Tools / Connectors
+### OQ-13：Skills / Tools / Connectors
 - MVP 必须内置哪些基础能力？
 - 用户与组织如何配置、授权、撤销和管理连接器？
 - Skill 的版本、来源与依赖安全需要做到什么程度？
 
-### OQ-15：Search 与知识检索
+### OQ-14：Search 与知识检索
 - MVP 搜索只覆盖 Space 文件，还是同时覆盖 Main Chat、Work 和 Project Memory？
 - 跨 Context 检索的权限过滤和引用呈现如何实现？
 
-### OQ-16：Usage、配额与通知
+### OQ-15：Usage、配额与通知
 - MVP 是否需要用户可见的用量页面，还是先保证底层计量？
 - User、Organization、Bot、Work、Routine 和 Execution 的成本如何归因？
 - 后台 Work 的进度、阻塞和完成通知支持哪些渠道？
 
-### OQ-17：Onboarding 与数据生命周期
+### OQ-16：Onboarding 与数据生命周期
 - 首期是否支持公开注册、自助创建 Organization 和邀请成员？
 - 用户、Bot、Organization、Project 的删除、导出与迁移需要覆盖哪些对象？
 - 数据保留和永久删除如何满足企业要求？
