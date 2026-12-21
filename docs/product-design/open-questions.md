@@ -4,27 +4,32 @@
 
 ## P0：影响核心产品行为
 
-
 ### OQ-01：Organization Bot 的 Work 参与权限与敏感工作隔离
 - 哪些成员可以修改目标、追加指令、取消、恢复或归档共享 Work？
 - 敏感 Work 如何指定可见成员，谁有权设置或调整其可见范围？
 - 成员离开 Organization / Project 后，历史 Work 的访问权如何处理？
 
-### OQ-03：Main Context 与 Background Context 生命周期
-- Background Context 在 Work 完成后保留多久，何时归档或清理？
-- 一个 Background Context 是否可承载多个 Work，还是 MVP 先采用一对一？
-- 用户从 Main Chat 发起任务时，何时创建 Background Context，如何处理后续追加指令？
+### OQ-03：Background Context 的保留与清理策略
+- Background Context 结束后保留多久，何时归档或清理？
+- 用户删除 Bot、Organization 或相关资源时，Background Context 历史如何按数据生命周期策略处理？
+- 是否需要用户可配置的保留期限，还是由系统/组织策略统一管理？
 
-### OQ-04：Main Context 消息并发与打断
-- 用户新消息到达时，正在进行的交互 Execution 是等待、让出还是中断？
+> 已确认：Background Context 不按 Work 一对一划分；可以关联零个、一个或多个 Work，并包含多次 Execution。Context 的创建、复用和结束语义见 D-21 及后台执行文档。
+
+### OQ-04：消息队列的边界规则
 - Bot-to-Bot 消息队列的优先级、过期、重试和去重规则是什么？
-- 用户消息与 Bot 消息同时到达时如何排序？
+- 用户消息与 Bot 消息同时到达时，具体排序和公平性规则是什么？
+- 多个后台活动同时向 Main Context 提交重要事件时，如何排序、合并或避免通知过载？
+
+> 已确认：不同 Context 可以并行；同一 Context 内需要 Agent 处理的消息按序处理。Main Context 同步执行期间，普通新消息默认排队；明确停止或干预指令可以触发相应控制。
 
 ### OQ-05：Work 生命周期细节
 - Work 是否需要 Pause / Resume，还是统一用 Blocked 表达等待？
-- Work 的目标、约束和验收标准在执行中允许如何修改？
 - Work 失败后继续、重新规划、重试和终止的交互如何区分？
 - Work 完成后是否允许重新打开？
+- Work 目标或约束变更的记录粒度、变更通知和影响评估需要做到什么程度？
+
+> 已确认：Agent 可以根据用户补充要求更新原 Work 的目标或约束，并通知相关执行活动重新评估；已完成操作不会因目标变更自动回滚。无需引入 Work Revision。
 
 ### OQ-06：Bot-to-Bot 消息协议
 - 接收确认、拒绝、超时、重试、去重和结果关联的最小协议是什么？
@@ -111,5 +116,5 @@
 
 1. 每次只讨论一个明确问题或一组紧密相关的问题。
 2. 用户确认后，更新决策记录和对应专题文档。
-3. 删除已关闭的问题，不把已确认结论留在 Open Questions。
+3. 删除已关闭的问题，不把已确认结论留在 Open Questions；若同一主题仍有未决细节，应只保留未决部分并注明已确认边界。
 4. 只有确认属于 MVP 的问题才进入 MVP 规格与实施清单。
