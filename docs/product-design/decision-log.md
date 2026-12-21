@@ -22,27 +22,27 @@
 ### D-04：交互与后台执行分离，但 Bot 身份统一
 **状态：Confirmed**
 
-简单请求在 Main Context 中交互处理。复杂或耗时任务由同一个 Bot Runtime 在独立 Background Context 中执行。后台执行不是新 Bot，也不是第二个用户可见 Chat。
+简单请求通常在 Main Context 中交互处理；复杂或耗时任务可以由同一个 Bot Runtime 在独立 Background Context 中执行。后台执行不是新 Bot，也不是第二个用户可见 Chat。是否后台执行、是否创建 Background Context 与是否创建 Work 是不同判断，不存在固定的创建链路。
 
 ### D-05：Context 是执行与信息隔离边界
 **状态：Confirmed**
 
-Main、Background、Routine、Group 等 Context 的对话历史和执行状态相互隔离；它们可以在授权范围内访问相同的 Space、Memory 或其他资源。Context 不是文件资源隔离边界。
+Main、Background、Routine、Group 等 Context 的对话历史和执行状态相互隔离；它们可以在授权范围内访问相同的 Space、Memory 或其他资源。Context 不是文件资源隔离边界。Context 之间通过显式消息传递或授权检索协作，不自动共享完整历史。
 
 ### D-06：Work 归属于创建它的 Context
 **状态：Confirmed**
 
-Work 只属于一个 Owner Context，不因执行者、委派关系或结果回传而转移归属。Main Context 发起后台任务时，后台 Context 创建并拥有 Work；Main Context 是请求方和结果接收方。
+Work 是 Agent 按需创建的可选持续工作对象，唯一归属于实际创建它的 Context。Main Context 发起后台执行不意味着必然创建 Work，也不意味着 Main Context 自动成为后台 Work 的 Owner。Work 不因执行者、Subagent 或委派关系变化而转移归属。
 
 ### D-07：Work 是持续目标，Execution 是一次运行
 **状态：Confirmed**
 
-Work 描述目标、约束、完成标准和持续状态。Execution 记录一次运行过程。Work 可以跨多次 Execution 推进；Execution 成功不自动意味着 Work 完成。
+Work 描述目标、约束、完成标准和持续状态。Execution 记录一次运行过程。Execution 可以不关联 Work；一个 Work 可以跨多次 Execution 推进。Execution 成功不自动意味着 Work 完成。
 
-### D-08：简单交互不强制创建 Work
+### D-08：Work 是否创建由 Agent 自主决定
 **状态：Confirmed**
 
-简单问答、翻译、短文本和简单计算通常直接响应。需要多步骤、持续推进或跨时间执行时才创建 Work。
+Work 不是请求处理或后台执行的必经对象。Agent 根据实际执行需要决定是否创建，可在执行开始时或执行过程中创建。一次性、耗时或多步骤执行也可能不创建 Work；没有 Work 不影响 Execution 正常运行、记录和完成。
 
 ### D-09：Bot 与 User / Organization 的基础资源授权一致
 **状态：Confirmed**
@@ -94,20 +94,6 @@ Bot 可提出 Project Memory 更新，Runtime 负责管理写入；低风险内�
 
 不强制引入独立 Task Revision、Attempt、Coordinator、复杂 DAG 或多层 Plan Runtime。只有出现明确业务需求时再扩展。
 
-## 已被替代的历史方向
-
-以下旧设计不再作为当前方案，也不应在专题文档中继续作为并列模型：
-
-- 独立 Primary / Personal Agent 与多个 Specialist Agent：由统一 Bot 身份模型替代。
-- Agent 独立身份、独立 Main Conversation、Agent Definition / Access / Delegation Binding 作为用户核心产品模型：由 Bot + Main Context + Runtime 内部委派替代。
-- Work 以 Conversation 作为唯一归属边界：由 Context 作为 Work Owner 边界替代。
-- 通过父 Agent、Work、子 Agent、Organization 等权限交集计算委派权限：由 Bot 按自身 User / Organization 授权范围工作、委派不转移权限替代。
-- Personal Workspace 作为包含会话、Agent、Work 和文件的聚合对象：由 Space / Context / Work 各自承担职责替代。
-- Task Revision / Attempt / Coordinator / Outbox 等复杂 Plan Runtime：暂缓，不属于 MVP 基线。
-
-旧决策编号不再作为当前规范引用；如需追溯历史，以 Git 历史为准。
-
-
 ### D-19：Bot 生命周期与基础配置模型
 **状态：Confirmed**
 
@@ -122,7 +108,6 @@ Bot 是长期存在的工作主体，拥有独立身份、行为定义、执行�
 - 归档用于退出日常使用并保留历史；允许恢复。
 - 删除 Bot 时不得连带删除其使用的共享 Space、Workspace 或 User / Organization 级外部连接。Bot 自有 Memory 随 Bot 删除；关联 Routine 停用或解除关联；运行中任务需按删除流程处理，历史与审计按数据保留策略处理。
 
-
 ### D-20：Organization Bot 的共享使用与 Project 关联
 **状态：Confirmed**
 
@@ -131,3 +116,31 @@ Bot 是长期存在的工作主体，拥有独立身份、行为定义、执行�
 - Work 默认在所属 Organization / Project 范围内可见；敏感 Work 可以单独限制可见范围。Work 的可见性与参与权限不是 Main Chat 可见性的简单复制。
 - Organization Bot 归 Organization 所有。Project 通过关联/授权使用 Bot，不拥有 Bot；Bot 可参与多个 Project。
 - Project 使用 Bot 时使用对应 Project Context 和 Project 资源范围；Bot 基础配置不因 Project 自动复制或覆盖。
+
+### D-21：Background Context、Execution 与 Work 解耦
+**状态：Confirmed**
+
+- Main Context 是 Bot 唯一的用户聊天入口；Background Context 是 Runtime 为后台执行活动建立的独立上下文，不是独立 Chat。
+- Execution 是一次具体执行；Context 组织交互信息与执行历史；Work 是 Agent 按需创建的可选持续工作对象。三者没有固定的一一对应关系。
+- Agent 自主决定是否创建 Work。执行周期可以没有 Work；Background Context 可以关联零个、一个或多个 Work，并包含多次 Execution。
+- Background Context 按执行活动的上下文连续性组织，而不是按 Work 划分。Agent 判断是否延续已有活动，Runtime 负责创建、复用、持久化和隔离。
+- 同一段连续工作通常复用 Context；独立目标，或具有不同访问范围、隐私边界、生命周期要求的活动应隔离到不同 Context。已结束 Context 可继续使用，也可由新 Context 引用其结果。
+- 用户消息首先进入 Main Context。Agent 判断消息意图和后台活动关联关系；Runtime 负责传递。无法判断时向用户澄清，不广播给所有后台 Context。
+- Context 之间不自动共享完整历史。Main Context 可按需查询后台状态和历史；Background Context 接收相关消息并向 Main Context 反馈结果和重要事件。
+- Main 与 Background Context 使用同一 Bot 身份和权限主体，但信息可见范围独立；跨 Context 信息传递保留来源和授权边界。
+- 同一 Bot 可在不同 Context 中并行执行；同一 Context 内的消息处理和状态变更保持有序与一致。
+- 后台通知分为重要事件、普通进度和详细执行历史；分别进入 Main Chat、更新活动状态/摘要、保留在 Background Context。
+- Execution 结束不销毁 Context。活动结束后保留历史；用户可在 Main Chat 中重新引用，Agent 判断复用原 Context 继续执行，或创建新 Context 并引用旧结果。
+
+## 已被替代的历史方向
+
+以下旧设计不再作为当前方案，也不应在专题文档中继续作为并列模型：
+
+- 独立 Primary / Personal Agent 与多个 Specialist Agent：由统一 Bot 身份模型替代。
+- Agent 独立身份、独立 Main Conversation、Agent Definition / Access / Delegation Binding 作为用户核心产品模型：由 Bot + Main Context + Runtime 内部委派替代。
+- Work 以 Conversation 作为唯一归属边界：由 Context 作为 Work Owner 边界替代。
+- 通过父 Agent、Work、子 Agent、Organization 等权限交集计算委派权限：由 Bot 按自身 User / Organization 授权范围工作、委派不转移权限替代。
+- Personal Workspace 作为包含会话、Agent、Work 和文件的聚合对象：由 Space / Context / Work 各自承担职责替代。
+- Task Revision / Attempt / Coordinator / Outbox 等复杂 Plan Runtime：暂缓，不属于 MVP 基线。
+
+旧决策编号不再作为当前规范引用；如需追溯历史，以 Git 历史为准。
